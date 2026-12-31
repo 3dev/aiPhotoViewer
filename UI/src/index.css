@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+:root {
+  --in-oklab: ;
+}
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root {
+    --in-oklab: in oklab;
+  }
+}
+
 @layer base {
   * {
     border-color: rgb(63 63 70 / 0.6);
@@ -57,6 +67,81 @@
     transform: translateY(0) scale(1);
     filter: blur(0);
   }
+}
+
+@keyframes slideshow-flare-spin {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  to {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+}
+
+.slideshow-name-flare {
+  --flare-radius: 0.75rem;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: var(--flare-radius);
+  padding: 1.5px;
+  background: linear-gradient(
+    135deg var(--in-oklab),
+    rgb(254 243 199 / 0.45),
+    rgb(255 255 255 / 0.12) 45%,
+    rgb(165 180 252 / 0.4)
+  );
+  box-shadow:
+    0 10px 30px rgb(0 0 0 / 0.85),
+    0 0 18px rgb(251 191 36 / 0.28),
+    0 0 38px rgb(129 140 248 / 0.16);
+}
+
+.slideshow-name-flare::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: max(165%, 14rem);
+  aspect-ratio: 1;
+  pointer-events: none;
+  z-index: 0;
+  transform: translate(-50%, -50%) rotate(25deg);
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    rgb(255 255 255 / 0.1) 50deg,
+    rgb(245 158 11 / 0.55) 74deg,
+    #fef08a 86deg,
+    #ffffff 92deg,
+    #fde68a 98deg,
+    rgb(129 140 248 / 0.65) 118deg,
+    transparent 150deg,
+    transparent 235deg,
+    rgb(165 180 252 / 0.4) 265deg,
+    rgb(254 243 199 / 0.85) 275deg,
+    rgb(245 158 11 / 0.35) 290deg,
+    transparent 325deg
+  );
+  @media (prefers-reduced-motion: no-preference) {
+    animation: slideshow-flare-spin 3.2s linear infinite;
+  }
+}
+
+.slideshow-name-flare[data-paused="true"]::before {
+  animation-play-state: paused;
+}
+
+.slideshow-name-flare-inner {
+  position: relative;
+  z-index: 1;
+  border-radius: calc(var(--flare-radius) - 1.5px);
+  background: rgb(9 9 11 / 0.78);
+  backdrop-filter: blur(12px);
+}
+
+.slideshow-name-flare-lg {
+  --flare-radius: 1rem;
 }
 
 .animate-slideshow-photo {

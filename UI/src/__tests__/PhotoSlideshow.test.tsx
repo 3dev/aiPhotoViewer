@@ -184,6 +184,14 @@ describe('PhotoSlideshow', () => {
     expect(cards[0].style.animationDuration).toBe(cards[1].style.animationDuration)
     expect(cards[1].style.animationDuration).toBe(cards[2].style.animationDuration)
 
+    // Luminous flare border active while playing
+    const flares = screen.getAllByTestId('slideshow-name-flare')
+    expect(flares).toHaveLength(3)
+    flares.forEach((flare) => {
+      expect(flare).toHaveClass('slideshow-name-flare')
+      expect(flare).toHaveAttribute('data-paused', 'false')
+    })
+
     fireEvent.click(screen.getByLabelText('Previous photo'))
     expect(screen.getByText('3 / 3')).toBeInTheDocument()
     expect(screen.getByText('No tagged people')).toBeInTheDocument()
@@ -209,9 +217,10 @@ describe('PhotoSlideshow', () => {
     expect(screen.getByText('2 / 3')).toBeInTheDocument()
     expect(screen.getByText('Elena')).toBeInTheDocument()
 
-    // Pause stops auto-advance.
+    // Pause stops auto-advance and pauses flare border animation.
     fireEvent.keyDown(window, { key: ' ', code: 'Space' })
     expect(screen.getByLabelText('Play slideshow')).toBeInTheDocument()
+    expect(screen.getByTestId('slideshow-name-flare')).toHaveAttribute('data-paused', 'true')
     act(() => {
       vi.advanceTimersByTime(10000)
     })

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"strings"
@@ -103,6 +104,9 @@ func (m *mockStorage) Open(relPath string) (io.ReadCloser, int64, error) {
 	}
 	return a.Get(0).(io.ReadCloser), a.Get(1).(int64), a.Error(2)
 }
+func (m *mockStorage) Delete(relPath string) error {
+	return m.Called(relPath).Error(0)
+}
 func (m *mockStorage) DeleteDir(relDir string) error {
 	return m.Called(relDir).Error(0)
 }
@@ -174,6 +178,7 @@ func TestPhotoService_UploadAndScan(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidInput)
 
 	st.On("Save", mock.Anything, mock.Anything).Return(nil)
+	st.On("Delete", mock.Anything).Return(nil)
 	pr.On("Create", mock.Anything, mock.Anything).Return(nil)
 	pub.On("PublishUploaded", mock.Anything, mock.Anything).Return(nil)
 
@@ -260,6 +265,22 @@ func TestPhotoService_FacesAndMedia(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(5), size)
 	assert.Equal(t, "image/jpeg", ct)
+	_ = rc.Close()
+
+	// OpenMedia serves JPEG content-type for PNG thumbnail and PNG for original
+	pngPhoto := &model.Photo{
+		ID: "p_png", UserID: "u1", StoragePath: "u1/p_png/original.png", ThumbnailPath: "u1/p_png/thumb.jpg", ContentType: "image/png",
+	}
+	pr.On("FindByID", mock.Anything, "u1", "p_png").Return(pngPhoto, nil)
+	st.On("Open", "u1/p_png/thumb.jpg").Return(io.NopCloser(strings.NewReader("thumb")), int64(5), nil).Once()
+	rc, _, ct, err = svc.OpenMedia(ctx, "u1", "p_png", true)
+	require.NoError(t, err)
+	assert.Equal(t, "image/jpeg", ct)
+	_ = rc.Close()
+	st.On("Open", "u1/p_png/original.png").Return(io.NopCloser(strings.NewReader("png")), int64(3), nil).Once()
+	rc, _, ct, err = svc.OpenMedia(ctx, "u1", "p_png", false)
+	require.NoError(t, err)
+	assert.Equal(t, "image/png", ct)
 	_ = rc.Close()
 
 	// TagFace creates new person
@@ -593,5 +614,110 @@ func TestPhotoService_QdrantDegradation(t *testing.T) {
 		pub.On("PublishPersonDeleted", mock.Anything, mock.Anything).Return(nil).Once()
 
 		require.NoError(t, svc.DeletePerson(ctx, "u1", "per1"))
+	})
+}
+
+func TestPhotoService_UploadPreservesOriginalsAndScanCopy(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("upright jpeg saves original without scan copy", func(t *testing.T) {
+		svc, pr, _, st, pub, _, _ := newTestPhotoSvc()
+		raw := makeJPEG(t, 400, 300)
+
+		var savedPaths []string
+		var savedOriginal []byte
+		st.On("Save", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			p := args.String(0)
+			savedPaths = append(savedPaths, p)
+			if strings.HasSuffix(p, "/original.jpg") {
+				savedOriginal = args.Get(1).([]byte)
+			}
+		}).Return(nil)
+		var created *model.Photo
+		pr.On("Create", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			created = args.Get(1).(*model.Photo)
+		}).Return(nil).Once()
+		var published *model.PhotoUploadedEvent
+		pub.On("PublishUploaded", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			published = args.Get(1).(*model.PhotoUploadedEvent)
+		}).Return(nil).Once()
+
+		res, err := svc.UploadBatch(ctx, "u1", []UploadFile{{Filename: "upright.jpg", Data: raw}})
+		require.NoError(t, err)
+		require.Len(t, res.Uploaded, 1)
+		assert.Equal(t, raw, savedOriginal)
+		assert.Len(t, savedPaths, 2)
+		assert.True(t, strings.HasSuffix(created.StoragePath, "/original.jpg"))
+		assert.Equal(t, "image/jpeg", created.ContentType)
+		assert.Equal(t, int64(len(raw)), created.FileSize)
+		assert.True(t, strings.HasSuffix(published.StoragePath, "/original.jpg"))
+	})
+
+	t.Run("png preserves original bytes and content type", func(t *testing.T) {
+		svc, pr, _, st, pub, _, _ := newTestPhotoSvc()
+		raw := makePNG(t, 200, 200)
+
+		var savedOriginal []byte
+		st.On("Save", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			if strings.HasSuffix(args.String(0), "/original.png") {
+				savedOriginal = args.Get(1).([]byte)
+			}
+		}).Return(nil)
+		var created *model.Photo
+		pr.On("Create", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			created = args.Get(1).(*model.Photo)
+		}).Return(nil).Once()
+		var published *model.PhotoUploadedEvent
+		pub.On("PublishUploaded", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			published = args.Get(1).(*model.PhotoUploadedEvent)
+		}).Return(nil).Once()
+
+		res, err := svc.UploadBatch(ctx, "u1", []UploadFile{{Filename: "pic.png", Data: raw}})
+		require.NoError(t, err)
+		require.Len(t, res.Uploaded, 1)
+		assert.Equal(t, raw, savedOriginal)
+		assert.True(t, strings.HasSuffix(created.StoragePath, "/original.png"))
+		assert.Equal(t, "image/png", created.ContentType)
+		assert.True(t, strings.HasSuffix(published.StoragePath, "/original.png"))
+	})
+
+	t.Run("rotated jpeg saves original and temporary scan copy deleted on scan", func(t *testing.T) {
+		svc, pr, _, st, pub, _, _ := newTestPhotoSvc()
+		raw := injectJPEGEXIF(t, makeJPEG(t, 600, 300), 6, binary.BigEndian, false)
+
+		var savedPaths []string
+		var savedOriginal []byte
+		st.On("Save", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			p := args.String(0)
+			savedPaths = append(savedPaths, p)
+			if strings.HasSuffix(p, "/original.jpg") {
+				savedOriginal = args.Get(1).([]byte)
+			}
+		}).Return(nil)
+		var created *model.Photo
+		pr.On("Create", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			created = args.Get(1).(*model.Photo)
+		}).Return(nil).Once()
+		var published *model.PhotoUploadedEvent
+		pub.On("PublishUploaded", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			published = args.Get(1).(*model.PhotoUploadedEvent)
+		}).Return(nil).Once()
+
+		res, err := svc.UploadBatch(ctx, "u1", []UploadFile{{Filename: "rotated.jpg", Data: raw}})
+		require.NoError(t, err)
+		require.Len(t, res.Uploaded, 1)
+		assert.Equal(t, raw, savedOriginal)
+		assert.Len(t, savedPaths, 3)
+		assert.True(t, strings.HasSuffix(created.StoragePath, "/original.jpg"))
+		assert.Equal(t, 300, created.Width)
+		assert.Equal(t, 600, created.Height)
+		assert.True(t, strings.HasSuffix(published.StoragePath, "/scan.jpg"))
+
+		pr.On("FindByID", mock.Anything, "u1", created.ID).Return(created, nil).Once()
+		pr.On("Save", mock.Anything, mock.Anything).Return(nil).Once()
+		st.On("Delete", "u1/"+created.ID+"/scan.jpg").Return(nil).Once()
+
+		require.NoError(t, svc.HandleScanned(ctx, model.PhotoScannedEvent{PhotoID: created.ID, UserID: "u1", Status: "ok"}))
+		st.AssertCalled(t, "Delete", "u1/"+created.ID+"/scan.jpg")
 	})
 }

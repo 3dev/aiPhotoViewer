@@ -70,6 +70,18 @@ func (s *LocalStorage) Open(relPath string) (io.ReadCloser, int64, error) {
 	return f, info.Size(), nil
 }
 
+// Delete removes a single stored file under root. Missing files are ignored.
+func (s *LocalStorage) Delete(relPath string) error {
+	full, err := s.safeJoin(relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("delete media file failed: %w", err)
+	}
+	return nil
+}
+
 // DeleteDir removes a photo's storage directory recursively.
 func (s *LocalStorage) DeleteDir(relDir string) error {
 	full, err := s.safeJoin(relDir)

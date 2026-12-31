@@ -112,7 +112,7 @@ When running behind Caddy, Traefik, Nginx Proxy Manager, or Cloudflare Tunnel:
 
 By default, `docker-compose.yml` uses named Docker volumes:
 
-- `photo_storage` — normalized photos and thumbnails
+- `photo_storage` — original photos and thumbnails
 - `mongo_data` — `auth_db`, `photo_db`, and `search_db` (source of truth)
 - `qdrant_data` — face embedding vector index (automatically rebuilt from `photo_db` on startup if empty/missing)
 - `nats_data` — JetStream state

@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -16,17 +17,18 @@ import (
 // ErrUnsupportedMedia is returned for invalid image types or sizes.
 var ErrUnsupportedMedia = errors.New("unsupported image")
 
-// ProcessedImage holds EXIF-oriented normalized image bytes and its thumbnail.
+// ProcessedImage holds the untouched original bytes, an optional EXIF-normalized JPEG for scanning, and its thumbnail.
 type ProcessedImage struct {
-	NormalizedBytes []byte
-	ThumbnailBytes  []byte
-	ContentType     string
-	Extension       string
-	Width           int
-	Height          int
+	OriginalBytes  []byte
+	ScanBytes      []byte
+	ThumbnailBytes []byte
+	ContentType    string
+	Extension      string
+	Width          int
+	Height         int
 }
 
-// ImageProcessor validates, EXIF-orients, normalizes, and thumbnails uploaded images.
+// ImageProcessor validates, EXIF-orients, preserves originals, and thumbnails uploaded images.
 type ImageProcessor struct {
 	maxFileSizeBytes int64
 	thumbMaxEdge     int
@@ -40,7 +42,8 @@ func NewImageProcessor(maxFileSizeBytes int64, thumbMaxEdge int) *ImageProcessor
 	}
 }
 
-// Process validates raw bytes, applies EXIF auto-orientation, re-encodes cleanly, and generates a thumbnail.
+// Process validates raw bytes, keeps original bytes untouched, generates an EXIF-normalized JPEG
+// for face scanning only when EXIF orientation != 1, and generates a thumbnail.
 func (p *ImageProcessor) Process(raw []byte) (*ProcessedImage, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("%w: empty file", ErrUnsupportedMedia)
@@ -50,17 +53,28 @@ func (p *ImageProcessor) Process(raw []byte) (*ProcessedImage, error) {
 	}
 
 	mime := http.DetectContentType(raw)
+	var ext string
 	switch mime {
-	case "image/jpeg", "image/png", "image/webp":
+	case "image/jpeg":
+		ext = ".jpg"
+	case "image/png":
+		ext = ".png"
+	case "image/webp":
+		ext = ".webp"
 	default:
 		return nil, fmt.Errorf("%w: unsupported content type %s", ErrUnsupportedMedia, mime)
 	}
 
-	// Decode with AutoOrientation(true) so pixel buffer matches upright orientation BEFORE saving & scanning.
-	img, err := imaging.Decode(bytes.NewReader(raw), imaging.AutoOrientation(true))
+	img, err := imaging.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode failed: %v", ErrUnsupportedMedia, err)
 	}
+
+	orient := 1
+	if mime == "image/jpeg" {
+		orient = readJPEGEXIFOrientation(raw)
+	}
+	img = applyOrientation(img, orient)
 
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
@@ -68,9 +82,13 @@ func (p *ImageProcessor) Process(raw []byte) (*ProcessedImage, error) {
 		return nil, fmt.Errorf("%w: invalid image dimensions", ErrUnsupportedMedia)
 	}
 
-	var normBuf bytes.Buffer
-	if err := jpeg.Encode(&normBuf, img, &jpeg.Options{Quality: 90}); err != nil {
-		return nil, fmt.Errorf("encode normalized jpeg failed: %w", err)
+	var scanBytes []byte
+	if orient != 1 {
+		var scanBuf bytes.Buffer
+		if err := jpeg.Encode(&scanBuf, img, &jpeg.Options{Quality: 90}); err != nil {
+			return nil, fmt.Errorf("encode scan jpeg failed: %w", err)
+		}
+		scanBytes = scanBuf.Bytes()
 	}
 
 	thumbImg := resizeMaxEdge(img, p.thumbMaxEdge)
@@ -80,13 +98,120 @@ func (p *ImageProcessor) Process(raw []byte) (*ProcessedImage, error) {
 	}
 
 	return &ProcessedImage{
-		NormalizedBytes: normBuf.Bytes(),
-		ThumbnailBytes:  thumbBuf.Bytes(),
-		ContentType:     "image/jpeg",
-		Extension:       ".jpg",
-		Width:           w,
-		Height:          h,
+		OriginalBytes:  raw,
+		ScanBytes:      scanBytes,
+		ThumbnailBytes: thumbBuf.Bytes(),
+		ContentType:    mime,
+		Extension:      ext,
+		Width:          w,
+		Height:         h,
 	}, nil
+}
+
+// readJPEGEXIFOrientation parses the EXIF APP1 orientation tag (0x0112) from a JPEG buffer.
+// Returns 1 when not a JPEG, when no Exif orientation tag is present, or when malformed.
+func readJPEGEXIFOrientation(raw []byte) int {
+	if len(raw) < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+		return 1
+	}
+
+	offset := 2
+	for offset < len(raw) {
+		for offset < len(raw) && raw[offset] == 0xFF {
+			offset++
+		}
+		if offset >= len(raw) {
+			return 1
+		}
+		marker := raw[offset]
+		offset++
+
+		// Stop at EOI or SOS (start of entropy-coded image data).
+		if marker == 0xD9 || marker == 0xDA {
+			return 1
+		}
+		// Standalone markers without a length field (RST0..RST7, SOI, TEM).
+		if (marker >= 0xD0 && marker <= 0xD8) || marker == 0x01 {
+			continue
+		}
+		if offset+2 > len(raw) {
+			return 1
+		}
+		segLen := int(binary.BigEndian.Uint16(raw[offset : offset+2]))
+		if segLen < 2 || offset+segLen > len(raw) {
+			return 1
+		}
+		payloadStart := offset + 2
+		payloadEnd := offset + segLen
+
+		if marker == 0xE1 && payloadEnd-payloadStart >= 14 &&
+			string(raw[payloadStart:payloadStart+6]) == "Exif\x00\x00" {
+			return parseTIFFOrientation(raw[payloadStart+6 : payloadEnd])
+		}
+
+		offset = payloadEnd
+	}
+	return 1
+}
+
+func parseTIFFOrientation(tiff []byte) int {
+	if len(tiff) < 8 {
+		return 1
+	}
+	var bo binary.ByteOrder
+	switch string(tiff[:2]) {
+	case "II":
+		bo = binary.LittleEndian
+	case "MM":
+		bo = binary.BigEndian
+	default:
+		return 1
+	}
+	if bo.Uint16(tiff[2:4]) != 42 {
+		return 1
+	}
+	ifdOffset := int(bo.Uint32(tiff[4:8]))
+	if ifdOffset < 8 || ifdOffset+2 > len(tiff) {
+		return 1
+	}
+	numEntries := int(bo.Uint16(tiff[ifdOffset : ifdOffset+2]))
+	entriesStart := ifdOffset + 2
+	for i := 0; i < numEntries; i++ {
+		pos := entriesStart + i*12
+		if pos+12 > len(tiff) {
+			return 1
+		}
+		tag := bo.Uint16(tiff[pos : pos+2])
+		if tag == 0x0112 {
+			val := bo.Uint16(tiff[pos+8 : pos+10])
+			if val >= 1 && val <= 8 {
+				return int(val)
+			}
+			return 1
+		}
+	}
+	return 1
+}
+
+func applyOrientation(img image.Image, orient int) image.Image {
+	switch orient {
+	case 2:
+		return imaging.FlipH(img)
+	case 3:
+		return imaging.Rotate180(img)
+	case 4:
+		return imaging.FlipV(img)
+	case 5:
+		return imaging.Transpose(img)
+	case 6:
+		return imaging.Rotate270(img)
+	case 7:
+		return imaging.Transverse(img)
+	case 8:
+		return imaging.Rotate90(img)
+	default:
+		return img
+	}
 }
 
 func resizeMaxEdge(img image.Image, maxEdge int) image.Image {

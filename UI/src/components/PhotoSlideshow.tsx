@@ -342,14 +342,20 @@ export function PhotoSlideshow({
                             aria-hidden="true"
                             className="h-2 w-2 rounded-full bg-amber-300 shadow-[0_0_10px_rgba(252,211,77,0.95)]"
                           />
-                          <div className="relative overflow-hidden rounded-xl border border-white/20 bg-black/55 px-4 py-1.5 shadow-[0_10px_30px_rgba(0,0,0,0.85)] backdrop-blur-md">
-                            <span
-                              aria-hidden="true"
-                              className="absolute inset-x-3 top-0 h-px bg-gradient-to-r from-transparent via-amber-300/80 to-transparent"
-                            />
-                            <span className="whitespace-nowrap bg-gradient-to-r from-white via-amber-100 to-indigo-200 bg-clip-text text-base font-extrabold tracking-tight text-transparent drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)] sm:text-xl">
-                              {face.person_name}
-                            </span>
+                          <div
+                            data-testid="slideshow-name-flare"
+                            data-paused={isPlaying ? 'false' : 'true'}
+                            className="slideshow-name-flare"
+                          >
+                            <div className="slideshow-name-flare-inner relative overflow-hidden px-4 py-1.5">
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute inset-x-3 top-0 h-px bg-gradient-to-r from-transparent via-amber-200/90 to-transparent"
+                              />
+                              <span className="whitespace-nowrap bg-gradient-to-r from-white via-amber-100 to-indigo-200 bg-clip-text text-base font-extrabold tracking-tight text-transparent drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)] sm:text-xl">
+                                {face.person_name}
+                              </span>
+                            </div>
                           </div>
                         </div>
                       )
@@ -379,17 +385,24 @@ export function PhotoSlideshow({
                             }
                       }
                       className={cn(
-                        'relative overflow-hidden rounded-2xl border border-white/15 bg-black/45 px-6 py-2.5 text-center shadow-[0_12px_36px_rgba(0,0,0,0.75)] backdrop-blur-md',
                         isPlaying ? 'animate-slideshow-name-cinema' : 'animate-slideshow-name-hold',
                       )}
                     >
-                      <span
-                        aria-hidden="true"
-                        className="absolute inset-x-4 top-0 h-px bg-gradient-to-r from-transparent via-amber-300/70 to-transparent"
-                      />
-                      <span className="bg-gradient-to-r from-white via-amber-100 to-indigo-200 bg-clip-text text-2xl font-extrabold tracking-tight text-transparent drop-shadow-[0_2px_16px_rgba(0,0,0,0.9)] sm:text-4xl">
-                        {name}
-                      </span>
+                      <div
+                        data-testid="slideshow-name-flare"
+                        data-paused={isPlaying ? 'false' : 'true'}
+                        className="slideshow-name-flare slideshow-name-flare-lg"
+                      >
+                        <div className="slideshow-name-flare-inner relative overflow-hidden px-6 py-2.5 text-center">
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-x-4 top-0 h-px bg-gradient-to-r from-transparent via-amber-200/85 to-transparent"
+                          />
+                          <span className="bg-gradient-to-r from-white via-amber-100 to-indigo-200 bg-clip-text text-2xl font-extrabold tracking-tight text-transparent drop-shadow-[0_2px_16px_rgba(0,0,0,0.9)] sm:text-4xl">
+                            {name}
+                          </span>
+                        </div>
+                      </div>
                     </div>
                   ))}
                 </div>

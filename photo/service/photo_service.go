@@ -60,6 +60,7 @@ type PersonRepository interface {
 type FileStorage interface {
 	Save(relPath string, data []byte) error
 	Open(relPath string) (io.ReadCloser, int64, error)
+	Delete(relPath string) error
 	DeleteDir(relDir string) error
 }
 
@@ -181,15 +182,23 @@ func (s *PhotoService) UploadBatch(ctx context.Context, userID string, files []U
 
 		photoID := "pho_" + uuid.NewString()
 		relDir := filepath.Join(userID, photoID)
-		storagePath := filepath.Join(relDir, "normalized"+processed.Extension)
+		storagePath := filepath.Join(relDir, "original"+processed.Extension)
 		thumbPath := filepath.Join(relDir, "thumb.jpg")
 
-		if err := s.storage.Save(storagePath, processed.NormalizedBytes); err != nil {
+		if err := s.storage.Save(storagePath, processed.OriginalBytes); err != nil {
 			return nil, fmt.Errorf("store photo failed: %w", err)
 		}
 		if err := s.storage.Save(thumbPath, processed.ThumbnailBytes); err != nil {
 			_ = s.storage.DeleteDir(relDir)
 			return nil, fmt.Errorf("store thumbnail failed: %w", err)
+		}
+		scanPath := storagePath
+		if len(processed.ScanBytes) > 0 {
+			scanPath = filepath.Join(relDir, "scan.jpg")
+			if err := s.storage.Save(scanPath, processed.ScanBytes); err != nil {
+				_ = s.storage.DeleteDir(relDir)
+				return nil, fmt.Errorf("store scan image failed: %w", err)
+			}
 		}
 
 		now := s.nowFn()
@@ -200,7 +209,7 @@ func (s *PhotoService) UploadBatch(ctx context.Context, userID string, files []U
 			StoragePath:      storagePath,
 			ThumbnailPath:    thumbPath,
 			ContentType:      processed.ContentType,
-			FileSize:         int64(len(processed.NormalizedBytes)),
+			FileSize:         int64(len(processed.OriginalBytes)),
 			Width:            processed.Width,
 			Height:           processed.Height,
 			Status:           model.PhotoStatusScanning,
@@ -220,7 +229,7 @@ func (s *PhotoService) UploadBatch(ctx context.Context, userID string, files []U
 			OccurredAt:  now,
 			PhotoID:     photoID,
 			UserID:      userID,
-			StoragePath: storagePath,
+			StoragePath: scanPath,
 			Width:       processed.Width,
 			Height:      processed.Height,
 		}); err != nil {
@@ -278,6 +287,8 @@ func (s *PhotoService) HandleScanned(ctx context.Context, ev model.PhotoScannedE
 	if err := s.photos.Save(ctx, photo); err != nil {
 		return fmt.Errorf("save scanned photo failed: %w", err)
 	}
+	// Clean up temporary EXIF-normalized scan copy if one was created for orientation != 1.
+	_ = s.storage.Delete(filepath.Join(ev.UserID, ev.PhotoID, "scan.jpg"))
 	s.sse.Broadcast(ev.UserID, model.SSEEvent{Type: "photo.scanned", Data: photo.ToSummary()})
 	return nil
 }
@@ -344,15 +355,17 @@ func (s *PhotoService) GetPhoto(ctx context.Context, userID, photoID string) (*m
 	return p, nil
 }
 
-// OpenMedia opens either the thumbnail or EXIF-normalized original image stream.
+// OpenMedia opens either the thumbnail or original image stream.
 func (s *PhotoService) OpenMedia(ctx context.Context, userID, photoID string, thumbnail bool) (io.ReadCloser, int64, string, error) {
 	p, err := s.findPhoto(ctx, userID, photoID)
 	if err != nil {
 		return nil, 0, "", err
 	}
 	path := p.StoragePath
+	contentType := p.ContentType
 	if thumbnail {
 		path = p.ThumbnailPath
+		contentType = "image/jpeg"
 	}
 	rc, size, err := s.storage.Open(path)
 	if err != nil {
@@ -361,7 +374,7 @@ func (s *PhotoService) OpenMedia(ctx context.Context, userID, photoID string, th
 		}
 		return nil, 0, "", err
 	}
-	return rc, size, p.ContentType, nil
+	return rc, size, contentType, nil
 }
 
 // TagFace names or ignores a face on a photo and publishes photos.tagged when tagged mappings change.

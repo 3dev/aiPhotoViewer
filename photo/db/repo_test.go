@@ -109,7 +109,13 @@ func TestLocalStorage(t *testing.T) {
 	require.Error(t, st.Save("../../evil.jpg", []byte("x")))
 	_, _, err = st.Open("/etc/passwd")
 	require.Error(t, err)
+	require.Error(t, st.Delete("../escape"))
 	require.Error(t, st.DeleteDir(".."))
+
+	require.NoError(t, st.Delete("u1/p1/missing.jpg"))
+	require.NoError(t, st.Delete("u1/p1/normalized.jpg"))
+	_, _, err = st.Open("u1/p1/normalized.jpg")
+	require.ErrorIs(t, err, ErrNotFound)
 
 	require.NoError(t, st.DeleteDir("u1/p1"))
 	_, _, err = st.Open("u1/p1/normalized.jpg")
