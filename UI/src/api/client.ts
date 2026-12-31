@@ -74,7 +74,7 @@ export async function apiRequest<T>(
     throw new ApiError(
       res.status,
       body?.error?.code ?? 'HTTP_ERROR',
-      body?.error?.message ?? res.statusText ?? 'Request failed',
+      body?.error?.message || res.statusText || `Request failed (HTTP ${res.status})`,
       body?.error?.existing_person,
     )
   }

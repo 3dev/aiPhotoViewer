@@ -17,12 +17,13 @@ export const photosApi = {
     return apiRequest<PhotoListResponse>(`/api/photos${query ? `?${query}` : ''}`)
   },
   get: (id: string) => apiRequest<Photo>(`/api/photos/${encodeURIComponent(id)}`),
-  uploadBatch: (files: File[]) => {
+  uploadBatch: (files: File[], signal?: AbortSignal) => {
     const form = new FormData()
     files.forEach((f) => form.append('files', f))
     return apiRequest<BatchUploadResponse>('/api/photos', {
       method: 'POST',
       body: form,
+      signal,
     })
   },
   delete: (id: string) =>
