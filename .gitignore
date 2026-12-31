@@ -1,0 +1,29 @@
+# Environment & secrets
+.env
+.env.local
+
+# IDE
+.idea/
+.vscode/
+
+# Frontend
+UI/node_modules/
+UI/dist/
+UI/tsconfig.tsbuildinfo
+
+# Python
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Go / tests
+*.cover
+coverage.out
+
+# Local planning / agent notes
+AGENT.md
+plan.md
+
+# OS
+.DS_Store

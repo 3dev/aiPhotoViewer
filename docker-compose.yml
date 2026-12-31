@@ -1,0 +1,217 @@
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASS:?MONGO_ROOT_PASS is required}
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  mongo-init:
+    image: mongo:7
+    restart: "no"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      MONGO_ROOT_USER: ${MONGO_ROOT_USER:-root}
+      MONGO_ROOT_PASS: ${MONGO_ROOT_PASS:?MONGO_ROOT_PASS is required}
+      AUTH_MONGO_PASS: ${AUTH_MONGO_PASS:?AUTH_MONGO_PASS is required}
+      PHOTO_MONGO_PASS: ${PHOTO_MONGO_PASS:?PHOTO_MONGO_PASS is required}
+      SEARCH_MONGO_PASS: ${SEARCH_MONGO_PASS:?SEARCH_MONGO_PASS is required}
+    entrypoint:
+      - mongosh
+      - --quiet
+      - mongodb://mongo:27017/admin
+      - --eval
+      - |
+        db.getSiblingDB('admin').auth(process.env.MONGO_ROOT_USER, process.env.MONGO_ROOT_PASS);
+        function ensureUser(dbName, username, password) {
+          var targetDb = db.getSiblingDB(dbName);
+          if (!targetDb.getUser(username)) {
+            targetDb.createUser({
+              user: username,
+              pwd: password,
+              roles: [{ role: 'readWrite', db: dbName }]
+            });
+            print('Created user ' + username + ' on ' + dbName);
+          } else {
+            targetDb.updateUser(username, {
+              pwd: password,
+              roles: [{ role: 'readWrite', db: dbName }]
+            });
+            print('Updated user ' + username + ' on ' + dbName);
+          }
+        }
+        ensureUser('auth_db', 'auth_user', process.env.AUTH_MONGO_PASS);
+        ensureUser('photo_db', 'photo_user', process.env.PHOTO_MONGO_PASS);
+        ensureUser('search_db', 'search_user', process.env.SEARCH_MONGO_PASS);
+
+  nats:
+    image: nats:2.10-alpine
+    restart: unless-stopped
+    command: ["-js", "-sd", "/data/jetstream", "-m", "8222"]
+    volumes:
+      - nats_data:/data/jetstream
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  face-detector:
+    image: ghcr.io/3dev/aiphoto-face-detector:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      SCORE_THRESHOLD: ${FACE_SCORE_THRESHOLD:-0.75}
+      NMS_THRESHOLD: ${FACE_NMS_THRESHOLD:-0.3}
+      MAX_EDGE: ${FACE_MAX_EDGE:-1280}
+      MODEL_PATH: /app/models/face_detection_yunet_2023mar.onnx
+      RECOGNIZER_MODEL_PATH: /app/models/face_recognition_sface_2021dec.onnx
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8085/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  auth:
+    image: ghcr.io/3dev/aiphoto-auth:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MONGO_URI: mongodb://auth_user:${AUTH_MONGO_PASS:?AUTH_MONGO_PASS is required}@mongo:27017/auth_db?authSource=auth_db
+      MONGO_DB: auth_db
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8081/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  photo:
+    image: ghcr.io/3dev/aiphoto-photo:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MONGO_URI: mongodb://photo_user:${PHOTO_MONGO_PASS:?PHOTO_MONGO_PASS is required}@mongo:27017/photo_db?authSource=photo_db
+      MONGO_DB: photo_db
+      NATS_URL: nats://nats:4222
+      STORAGE_ROOT: /data/photos
+      SUGGESTION_THRESHOLD: ${SUGGESTION_THRESHOLD:-0.38}
+    volumes:
+      - photo_storage:/data/photos
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      nats:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8082/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  face-scan:
+    image: ghcr.io/3dev/aiphoto-face-scan:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      NATS_URL: nats://nats:4222
+      STORAGE_ROOT: /data/photos
+      DETECTOR_URL: http://face-detector:8085
+    volumes:
+      - photo_storage:/data/photos:ro
+    depends_on:
+      nats:
+        condition: service_healthy
+      face-detector:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8083/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  search:
+    image: ghcr.io/3dev/aiphoto-search:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MONGO_URI: mongodb://search_user:${SEARCH_MONGO_PASS:?SEARCH_MONGO_PASS is required}@mongo:27017/search_db?authSource=search_db
+      MONGO_DB: search_db
+      NATS_URL: nats://nats:4222
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      nats:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8084/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  api-gateway:
+    image: ghcr.io/3dev/aiphoto-api-gateway:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      AUTH_SERVICE_URL: http://auth:8081
+      PHOTO_SERVICE_URL: http://photo:8082
+      SEARCH_SERVICE_URL: http://search:8084
+    depends_on:
+      auth:
+        condition: service_healthy
+      photo:
+        condition: service_healthy
+      search:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  ui:
+    image: ghcr.io/3dev/aiphoto-ui:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "${UI_HOST_PORT:-8080}:80"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  mongo_data:
+  nats_data:
+  photo_storage:

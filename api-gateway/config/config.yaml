@@ -1,0 +1,9 @@
+service_name: api-gateway
+server_address: ":8080"
+app_env: development
+log_level: info
+auth_service_url: http://localhost:8081
+photo_service_url: http://localhost:8082
+search_service_url: http://localhost:8084
+request_timeout: 30s
+upload_timeout: 120s

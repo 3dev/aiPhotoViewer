@@ -1,0 +1,42 @@
+# Local development overlay.
+# Builds all services from source and exposes debug/dev ports on loopback (127.0.0.1) only.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
+services:
+  mongo:
+    ports:
+      - "127.0.0.1:${MONGO_HOST_PORT:-27018}:27017"
+
+  nats:
+    ports:
+      - "127.0.0.1:${NATS_HOST_PORT:-4223}:4222"
+      - "127.0.0.1:${NATS_MONITOR_HOST_PORT:-8223}:8222"
+
+  face-detector:
+    build:
+      context: ./face-detector
+
+  auth:
+    build:
+      context: ./auth
+
+  photo:
+    build:
+      context: ./photo
+
+  face-scan:
+    build:
+      context: ./face-scan
+
+  search:
+    build:
+      context: ./search
+
+  api-gateway:
+    build:
+      context: ./api-gateway
+    ports:
+      - "127.0.0.1:${GATEWAY_HOST_PORT:-8180}:8080"
+
+  ui:
+    build:
+      context: ./UI

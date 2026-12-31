@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+@layer base {
+  * {
+    border-color: rgb(63 63 70 / 0.6);
+  }
+  body {
+    background-color: #09090b;
+    color: #f4f4f5;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+}
+
+@keyframes slideshow-photo-fade {
+  0% {
+    opacity: 0;
+    transform: scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes slideshow-name-cinema {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.95);
+    filter: blur(6px);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: blur(0);
+  }
+  74% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: blur(0);
+  }
+  94%,
+  100% {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+    filter: blur(4px);
+  }
+}
+
+@keyframes slideshow-name-hold {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+    filter: blur(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: blur(0);
+  }
+}
+
+.animate-slideshow-photo {
+  animation: slideshow-photo-fade 600ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-slideshow-name-cinema {
+  animation-name: slideshow-name-cinema;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-fill-mode: both;
+}
+
+.animate-slideshow-name-hold {
+  animation: slideshow-name-hold 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-slideshow-photo,
+  .animate-slideshow-name-cinema,
+  .animate-slideshow-name-hold {
+    animation: none;
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}

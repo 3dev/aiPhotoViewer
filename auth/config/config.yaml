@@ -1,0 +1,9 @@
+service_name: auth-service
+server_address: ":8081"
+app_env: development
+log_level: info
+mongo_db: auth_db
+access_token_ttl: 15m
+refresh_token_ttl: 168h
+cookie_secure: false
+bcrypt_cost: 12

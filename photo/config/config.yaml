@@ -1,0 +1,12 @@
+service_name: photo-service
+server_address: ":8082"
+app_env: development
+log_level: info
+mongo_db: photo_db
+nats_url: nats://localhost:4222
+storage_root: /data/photos
+max_file_size_bytes: 20971520
+thumbnail_max_edge: 400
+stream_name: PHOTOS
+consumer_name: photo-scanned
+suggestion_threshold: 0.38

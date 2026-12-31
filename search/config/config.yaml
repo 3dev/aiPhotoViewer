@@ -1,0 +1,7 @@
+service_name: search-service
+server_address: ":8084"
+app_env: development
+log_level: info
+mongo_db: search_db
+nats_url: nats://localhost:4222
+stream_name: PHOTOS
