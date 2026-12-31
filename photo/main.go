@@ -89,7 +89,36 @@ func main() {
 	processor := service.NewImageProcessor(cfg.MaxFileSizeBytes, cfg.ThumbnailMaxEdge)
 	publisher := natsapi.NewPublisher(js)
 	sseHub := service.NewSSEHub()
-	photoSvc := service.NewPhotoService(photoRepo, personRepo, storage, processor, publisher, sseHub, cfg.SuggestionThreshold)
+
+	var vectorStore service.FaceVectorStore
+	if cfg.QdrantHost != "" {
+		qs, err := db.ConnectQdrant(cfg.QdrantHost, cfg.QdrantPort, cfg.QdrantAPIKey, cfg.QdrantCollection)
+		if err != nil {
+			slog.ErrorContext(ctx, "qdrant connect failed", "error", err)
+			os.Exit(1)
+		}
+		defer func() { _ = qs.Close() }()
+		qCtx, qCancel := context.WithTimeout(ctx, 15*time.Second)
+		if err := qs.EnsureCollection(qCtx); err != nil {
+			qCancel()
+			slog.ErrorContext(ctx, "ensure qdrant collection failed", "error", err)
+			os.Exit(1)
+		}
+		qCancel()
+		vectorStore = qs
+		slog.InfoContext(ctx, "qdrant vector store ready", "host", cfg.QdrantHost, "port", cfg.QdrantPort, "collection", cfg.QdrantCollection)
+	}
+
+	photoSvc := service.NewPhotoService(photoRepo, personRepo, storage, processor, publisher, sseHub, vectorStore, cfg.SuggestionThreshold, cfg.SuggestionTopK)
+	if vectorStore != nil {
+		bCtx, bCancel := context.WithTimeout(ctx, 60*time.Second)
+		if n, err := photoSvc.BackfillVectorsIfEmpty(bCtx); err != nil {
+			slog.WarnContext(ctx, "qdrant backfill failed", "error", err)
+		} else if n > 0 {
+			slog.InfoContext(ctx, "qdrant backfilled tagged faces", "count", n)
+		}
+		bCancel()
+	}
 
 	consumer := natsapi.NewConsumer(js, photoSvc, cfg.ConsumerName)
 	sub, err := consumer.Start()

@@ -23,6 +23,11 @@ type Config struct {
 	StreamName          string  `mapstructure:"stream_name"`
 	ConsumerName        string  `mapstructure:"consumer_name"`
 	SuggestionThreshold float64 `mapstructure:"suggestion_threshold"`
+	SuggestionTopK      int     `mapstructure:"suggestion_top_k"`
+	QdrantHost          string  `mapstructure:"qdrant_host"`
+	QdrantPort          int     `mapstructure:"qdrant_port"`
+	QdrantCollection    string  `mapstructure:"qdrant_collection"`
+	QdrantAPIKey        string  `mapstructure:"-"`
 }
 
 // Load reads config from file and env variables (MONGO_URI strictly from env).
@@ -40,6 +45,10 @@ func Load(configPath string) (*Config, error) {
 	v.SetDefault("stream_name", "PHOTOS")
 	v.SetDefault("consumer_name", "photo-scanned")
 	v.SetDefault("suggestion_threshold", 0.38)
+	v.SetDefault("suggestion_top_k", 5)
+	v.SetDefault("qdrant_host", "")
+	v.SetDefault("qdrant_port", 6334)
+	v.SetDefault("qdrant_collection", "face_embeddings")
 
 	if configPath != "" {
 		v.SetConfigFile(configPath)
@@ -66,6 +75,7 @@ func Load(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("unmarshal config failed: %w", err)
 	}
 	cfg.MongoURI = os.Getenv("MONGO_URI")
+	cfg.QdrantAPIKey = os.Getenv("QDRANT_API_KEY")
 	if cfg.MaxFileSizeBytes <= 0 {
 		return nil, fmt.Errorf("max_file_size_bytes must be positive")
 	}
@@ -74,6 +84,15 @@ func Load(configPath string) (*Config, error) {
 	}
 	if cfg.SuggestionThreshold <= 0 || cfg.SuggestionThreshold > 1.0 {
 		return nil, fmt.Errorf("suggestion_threshold must be in (0, 1]")
+	}
+	if cfg.SuggestionTopK <= 0 {
+		return nil, fmt.Errorf("suggestion_top_k must be positive")
+	}
+	if cfg.QdrantPort <= 0 {
+		return nil, fmt.Errorf("qdrant_port must be positive")
+	}
+	if cfg.QdrantCollection == "" {
+		return nil, fmt.Errorf("qdrant_collection must not be empty")
 	}
 	return &cfg, nil
 }

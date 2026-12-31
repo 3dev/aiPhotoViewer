@@ -10,3 +10,7 @@ thumbnail_max_edge: 400
 stream_name: PHOTOS
 consumer_name: photo-scanned
 suggestion_threshold: 0.38
+suggestion_top_k: 5
+qdrant_host: ""
+qdrant_port: 6334
+qdrant_collection: face_embeddings

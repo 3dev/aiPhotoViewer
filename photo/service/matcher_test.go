@@ -8,59 +8,88 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCosineSimilarity(t *testing.T) {
-	tests := []struct {
-		name string
-		a, b []float64
-		want float64
-	}{
-		{name: "identical unit vectors", a: []float64{0.6, 0.8}, b: []float64{0.6, 0.8}, want: 1.0},
-		{name: "orthogonal vectors", a: []float64{1, 0}, b: []float64{0, 1}, want: 0.0},
-		{name: "opposite vectors", a: []float64{1, 0}, b: []float64{-1, 0}, want: -1.0},
-		{name: "empty vector", a: nil, b: []float64{1, 0}, want: 0.0},
-		{name: "mismatched lengths", a: []float64{1, 0}, b: []float64{1, 0, 0}, want: 0.0},
-		{name: "zero norm", a: []float64{0, 0}, b: []float64{1, 0}, want: 0.0},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.InDelta(t, tc.want, CosineSimilarity(tc.a, tc.b), 1e-6)
-		})
-	}
-}
-
-func TestMatchEmbedding(t *testing.T) {
-	samples := []model.FaceSample{
-		{PersonID: "per_mary", PersonName: "Mary", Embedding: []float64{1, 0, 0}},
-		{PersonID: "per_mary", PersonName: "Mary", Embedding: []float64{0.9, 0.43589, 0}},
-		{PersonID: "per_paul", PersonName: "Paul", Embedding: []float64{0, 1, 0}},
-		{PersonID: "", PersonName: "Invalid", Embedding: []float64{1, 0, 0}},
-	}
-
+func TestPickSuggestionFromMatches(t *testing.T) {
 	tests := []struct {
 		name      string
-		query     []float64
-		samples   []model.FaceSample
+		matches   []model.VectorMatch
 		threshold float64
 		wantID    string
+		wantName  string
+		wantScore float64
 		wantNil   bool
 	}{
-		{name: "matches best sample for Mary", query: []float64{0.92, 0.39, 0}, samples: samples, threshold: 0.38, wantID: "per_mary"},
-		{name: "matches Paul", query: []float64{0.1, 0.99, 0}, samples: samples, threshold: 0.38, wantID: "per_paul"},
-		{name: "below threshold returns nil", query: []float64{0, 0, 1}, samples: samples, threshold: 0.38, wantNil: true},
-		{name: "empty query returns nil", query: nil, samples: samples, threshold: 0.38, wantNil: true},
-		{name: "empty samples returns nil", query: []float64{1, 0, 0}, samples: nil, threshold: 0.38, wantNil: true},
+		{
+			name:      "empty matches returns nil",
+			matches:   nil,
+			threshold: 0.38,
+			wantNil:   true,
+		},
+		{
+			name: "all below threshold returns nil",
+			matches: []model.VectorMatch{
+				{PersonID: "p1", PersonName: "Mary", Score: 0.30},
+				{PersonID: "", PersonName: "Blank", Score: 0.99},
+			},
+			threshold: 0.38,
+			wantNil:   true,
+		},
+		{
+			name: "single strong match",
+			matches: []model.VectorMatch{
+				{PersonID: "p1", PersonName: "Mary", Score: 0.81234},
+			},
+			threshold: 0.38,
+			wantID:    "p1",
+			wantName:  "Mary",
+			wantScore: 0.812,
+		},
+		{
+			name: "consensus multi-neighbor beats single outlier",
+			matches: []model.VectorMatch{
+				{PersonID: "p_outlier", PersonName: "Paul", Score: 0.65},
+				{PersonID: "p_mary", PersonName: "Mary", Score: 0.55},
+				{PersonID: "p_mary", PersonName: "Mary", Score: 0.52},
+			},
+			threshold: 0.38,
+			wantID:    "p_mary",
+			wantName:  "Mary",
+			wantScore: 0.55,
+		},
+		{
+			name: "higher score on subsequent match updates bestScore and personName",
+			matches: []model.VectorMatch{
+				{PersonID: "p1", PersonName: "Mary Old", Score: 0.50},
+				{PersonID: "p1", PersonName: "Mary New", Score: 0.62},
+			},
+			threshold: 0.38,
+			wantID:    "p1",
+			wantName:  "Mary New",
+			wantScore: 0.62,
+		},
+		{
+			name: "deterministic tie-breaking by personID",
+			matches: []model.VectorMatch{
+				{PersonID: "p_b", PersonName: "Bob", Score: 0.6},
+				{PersonID: "p_a", PersonName: "Alice", Score: 0.6},
+			},
+			threshold: 0.38,
+			wantID:    "p_a",
+			wantName:  "Alice",
+			wantScore: 0.6,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := MatchEmbedding(tc.query, tc.samples, tc.threshold)
+			got := PickSuggestionFromMatches(tc.matches, tc.threshold)
 			if tc.wantNil {
 				assert.Nil(t, got)
 				return
 			}
 			require.NotNil(t, got)
 			assert.Equal(t, tc.wantID, got.PersonID)
-			assert.GreaterOrEqual(t, got.Score, tc.threshold)
+			assert.Equal(t, tc.wantName, got.PersonName)
+			assert.InDelta(t, tc.wantScore, got.Score, 1e-6)
 		})
 	}
 }

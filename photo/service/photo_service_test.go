@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -40,12 +41,12 @@ func (m *mockPhotoRepo) CountPhotosWithPerson(ctx context.Context, userID, perso
 	a := m.Called(ctx, userID, personID)
 	return a.Get(0).(int64), a.Error(1)
 }
-func (m *mockPhotoRepo) FindTaggedFaceSamples(ctx context.Context, userID string) ([]model.FaceSample, error) {
-	a := m.Called(ctx, userID)
+func (m *mockPhotoRepo) FindAllTaggedFacePoints(ctx context.Context) ([]model.FaceVectorPoint, error) {
+	a := m.Called(ctx)
 	if a.Get(0) == nil {
 		return nil, a.Error(1)
 	}
-	return a.Get(0).([]model.FaceSample), a.Error(1)
+	return a.Get(0).([]model.FaceVectorPoint), a.Error(1)
 }
 func (m *mockPhotoRepo) RenamePersonInFaces(ctx context.Context, userID, personID, newDisplay, newNormalized string, now time.Time) error {
 	return m.Called(ctx, userID, personID, newDisplay, newNormalized, now).Error(0)
@@ -127,15 +128,47 @@ func (m *mockPub) PublishPersonDeleted(ctx context.Context, ev *model.PersonDele
 	return m.Called(ctx, ev).Error(0)
 }
 
-func newTestPhotoSvc() (*PhotoService, *mockPhotoRepo, *mockPersonRepo, *mockStorage, *mockPub, *SSEHub) {
-	pr, pp, st, pub, hub := new(mockPhotoRepo), new(mockPersonRepo), new(mockStorage), new(mockPub), NewSSEHub()
-	svc := NewPhotoService(pr, pp, st, NewImageProcessor(5*1024*1024, 400), pub, hub, 0.38)
-	return svc, pr, pp, st, pub, hub
+type mockVectorStore struct{ mock.Mock }
+
+func (m *mockVectorStore) CountPoints(ctx context.Context) (uint64, error) {
+	a := m.Called(ctx)
+	return a.Get(0).(uint64), a.Error(1)
+}
+func (m *mockVectorStore) UpsertFace(ctx context.Context, pt model.FaceVectorPoint) error {
+	return m.Called(ctx, pt).Error(0)
+}
+func (m *mockVectorStore) UpsertBatch(ctx context.Context, pts []model.FaceVectorPoint) error {
+	return m.Called(ctx, pts).Error(0)
+}
+func (m *mockVectorStore) DeleteFace(ctx context.Context, faceID string) error {
+	return m.Called(ctx, faceID).Error(0)
+}
+func (m *mockVectorStore) DeleteByPhoto(ctx context.Context, userID, photoID string) error {
+	return m.Called(ctx, userID, photoID).Error(0)
+}
+func (m *mockVectorStore) DeleteByPerson(ctx context.Context, userID, personID string) error {
+	return m.Called(ctx, userID, personID).Error(0)
+}
+func (m *mockVectorStore) UpdatePersonPayload(ctx context.Context, userID, oldPersonID, newPersonID, newPersonName string) error {
+	return m.Called(ctx, userID, oldPersonID, newPersonID, newPersonName).Error(0)
+}
+func (m *mockVectorStore) SearchSimilar(ctx context.Context, userID string, embedding []float64, limit int, scoreThreshold float64) ([]model.VectorMatch, error) {
+	a := m.Called(ctx, userID, embedding, limit, scoreThreshold)
+	if a.Get(0) == nil {
+		return nil, a.Error(1)
+	}
+	return a.Get(0).([]model.VectorMatch), a.Error(1)
+}
+
+func newTestPhotoSvc() (*PhotoService, *mockPhotoRepo, *mockPersonRepo, *mockStorage, *mockPub, *mockVectorStore, *SSEHub) {
+	pr, pp, st, pub, vec, hub := new(mockPhotoRepo), new(mockPersonRepo), new(mockStorage), new(mockPub), new(mockVectorStore), NewSSEHub()
+	svc := NewPhotoService(pr, pp, st, NewImageProcessor(5*1024*1024, 400), pub, hub, vec, 0.38, 5)
+	return svc, pr, pp, st, pub, vec, hub
 }
 
 func TestPhotoService_UploadAndScan(t *testing.T) {
 	ctx := context.Background()
-	svc, pr, _, st, pub, hub := newTestPhotoSvc()
+	svc, pr, _, st, pub, vec, hub := newTestPhotoSvc()
 
 	_, err := svc.UploadBatch(ctx, "u1", nil)
 	require.ErrorIs(t, err, ErrInvalidInput)
@@ -162,8 +195,8 @@ func TestPhotoService_UploadAndScan(t *testing.T) {
 		Faces:  []model.Face{{FaceID: "man1", Source: model.FaceSourceManual, Status: model.FaceStatusUntagged}},
 	}
 	pr.On("FindByID", mock.Anything, "u1", "p1").Return(existing, nil).Once()
-	pr.On("FindTaggedFaceSamples", mock.Anything, "u1").Return([]model.FaceSample{
-		{PersonID: "per_mary", PersonName: "Mary", Embedding: []float64{0.6, 0.8}},
+	vec.On("SearchSimilar", mock.Anything, "u1", []float64{0.6, 0.8}, 5, 0.38).Return([]model.VectorMatch{
+		{FaceID: "fac_ref", PersonID: "per_mary", PersonName: "Mary", Score: 0.9999},
 	}, nil).Once()
 	pr.On("Save", mock.Anything, mock.Anything).Return(nil).Once()
 	err = svc.HandleScanned(ctx, model.PhotoScannedEvent{
@@ -186,8 +219,8 @@ func TestPhotoService_UploadAndScan(t *testing.T) {
 		Faces: []model.Face{{FaceID: "fd1", Status: model.FaceStatusUntagged, Embedding: []float64{1, 0}}},
 	}
 	pr.On("FindByID", mock.Anything, "u1", "p_dyn").Return(untaggedWithEmb, nil).Once()
-	pr.On("FindTaggedFaceSamples", mock.Anything, "u1").Return([]model.FaceSample{
-		{PersonID: "per_paul", PersonName: "Paul", Embedding: []float64{0.98, 0.2}},
+	vec.On("SearchSimilar", mock.Anything, "u1", []float64{1, 0}, 5, 0.38).Return([]model.VectorMatch{
+		{FaceID: "fac_paul", PersonID: "per_paul", PersonName: "Paul", Score: 0.98},
 	}, nil).Once()
 	fetched, err := svc.GetPhoto(ctx, "u1", "p_dyn")
 	require.NoError(t, err)
@@ -209,12 +242,12 @@ func TestPhotoService_UploadAndScan(t *testing.T) {
 
 func TestPhotoService_FacesAndMedia(t *testing.T) {
 	ctx := context.Background()
-	svc, pr, pp, st, pub, _ := newTestPhotoSvc()
+	svc, pr, pp, st, pub, vec, _ := newTestPhotoSvc()
 
 	photo := &model.Photo{
 		ID: "p1", UserID: "u1", StoragePath: "u1/p1/n.jpg", ThumbnailPath: "u1/p1/t.jpg", ContentType: "image/jpeg",
 		Faces: []model.Face{
-			{FaceID: "f1", Source: model.FaceSourceDetected, Status: model.FaceStatusUntagged},
+			{FaceID: "f1", Source: model.FaceSourceDetected, Status: model.FaceStatusUntagged, Embedding: []float64{0.6, 0.8}},
 		},
 		UntaggedCount: 1,
 		Status:        model.PhotoStatusNeedsTagging,
@@ -236,6 +269,9 @@ func TestPhotoService_FacesAndMedia(t *testing.T) {
 	pr.On("CountPhotosWithPerson", mock.Anything, "u1", mock.Anything).Return(int64(1), nil)
 	pp.On("SetPhotoCount", mock.Anything, "u1", mock.Anything, int64(1), mock.Anything).Return(nil)
 	pub.On("PublishTagged", mock.Anything, mock.Anything).Return(nil)
+	vec.On("UpsertFace", mock.Anything, mock.MatchedBy(func(pt model.FaceVectorPoint) bool {
+		return pt.FaceID == "f1" && pt.UserID == "u1" && pt.PhotoID == "p1" && pt.PersonName == "Mary"
+	})).Return(nil).Once()
 
 	updated, err := svc.TagFace(ctx, "u1", "p1", "f1", model.TagFaceRequest{Action: "tag", Name: " Mary "})
 	require.NoError(t, err)
@@ -248,7 +284,8 @@ func TestPhotoService_FacesAndMedia(t *testing.T) {
 	_, err = svc.TagFace(ctx, "u1", "p1", "missing", model.TagFaceRequest{Action: "ignore"})
 	require.ErrorIs(t, err, ErrNotFound)
 
-	// Ignore previously tagged face publishes updated snapshot
+	// Ignore previously tagged face publishes updated snapshot and removes vector
+	vec.On("DeleteFace", mock.Anything, "f1").Return(nil).Once()
 	updated, err = svc.TagFace(ctx, "u1", "p1", "f1", model.TagFaceRequest{Action: "ignore"})
 	require.NoError(t, err)
 	assert.Equal(t, model.FaceStatusIgnored, updated.Faces[0].Status)
@@ -290,13 +327,14 @@ func TestPhotoService_FacesAndMedia(t *testing.T) {
 	// DeletePhoto
 	pr.On("Delete", mock.Anything, "u1", "p1").Return(nil).Once()
 	st.On("DeleteDir", "u1/p1").Return(nil).Once()
+	vec.On("DeleteByPhoto", mock.Anything, "u1", "p1").Return(nil).Once()
 	pub.On("PublishDeleted", mock.Anything, mock.Anything).Return(nil).Once()
 	require.NoError(t, svc.DeletePhoto(ctx, "u1", "p1"))
 }
 
 func TestPhotoService_PeopleRenameAndMerge(t *testing.T) {
 	ctx := context.Background()
-	svc, pr, pp, _, pub, _ := newTestPhotoSvc()
+	svc, pr, pp, _, pub, vec, _ := newTestPhotoSvc()
 
 	mary := &model.Person{ID: "per_1", UserID: "u1", DisplayName: "Mary", NormalizedName: "mary"}
 	maryJane := &model.Person{ID: "per_2", UserID: "u1", DisplayName: "Mary Jane", NormalizedName: "mary jane"}
@@ -315,6 +353,7 @@ func TestPhotoService_PeopleRenameAndMerge(t *testing.T) {
 	pp.On("FindByNormalizedName", mock.Anything, "u1", "maria").Return(nil, db.ErrNotFound).Once()
 	pp.On("Rename", mock.Anything, "u1", "per_1", "Maria", "maria", mock.Anything).Return(nil).Once()
 	pr.On("RenamePersonInFaces", mock.Anything, "u1", "per_1", "Maria", "maria", mock.Anything).Return(nil).Once()
+	vec.On("UpdatePersonPayload", mock.Anything, "u1", "per_1", "per_1", "Maria").Return(nil).Once()
 	pub.On("PublishPersonRenamed", mock.Anything, mock.Anything).Return(nil).Once()
 
 	renamed, err := svc.RenamePerson(ctx, "u1", "per_1", model.RenamePersonRequest{DisplayName: "Maria"})
@@ -334,6 +373,7 @@ func TestPhotoService_PeopleRenameAndMerge(t *testing.T) {
 	pp.On("Delete", mock.Anything, "u1", "per_1").Return(nil).Once()
 	pr.On("CountPhotosWithPerson", mock.Anything, "u1", "per_2").Return(int64(4), nil).Once()
 	pp.On("SetPhotoCount", mock.Anything, "u1", "per_2", int64(4), mock.Anything).Return(nil).Once()
+	vec.On("UpdatePersonPayload", mock.Anything, "u1", "per_1", "per_2", "Mary Jane").Return(nil).Once()
 	pub.On("PublishPersonMerged", mock.Anything, mock.Anything).Return(nil).Once()
 
 	merged, err := svc.RenamePerson(ctx, "u1", "per_1", model.RenamePersonRequest{DisplayName: "Mary Jane", Merge: true})
@@ -349,9 +389,209 @@ func TestPhotoService_PeopleRenameAndMerge(t *testing.T) {
 	pp.On("FindByID", mock.Anything, "u1", "per_del").Return(&model.Person{ID: "per_del", NormalizedName: "ghost"}, nil).Once()
 	pr.On("ClearPersonFromFaces", mock.Anything, "u1", "per_del", mock.Anything).Return(nil).Once()
 	pp.On("Delete", mock.Anything, "u1", "per_del").Return(nil).Once()
+	vec.On("DeleteByPerson", mock.Anything, "u1", "per_del").Return(nil).Once()
 	pub.On("PublishPersonDeleted", mock.Anything, mock.Anything).Return(nil).Once()
 	require.NoError(t, svc.DeletePerson(ctx, "u1", "per_del"))
 
 	pp.On("FindByID", mock.Anything, "u1", "per_missing").Return(nil, db.ErrNotFound).Once()
 	require.ErrorIs(t, svc.DeletePerson(ctx, "u1", "per_missing"), ErrNotFound)
+}
+
+func TestPhotoService_BackfillVectorsIfEmpty(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("nil vector store is no-op", func(t *testing.T) {
+		svc := NewPhotoService(new(mockPhotoRepo), new(mockPersonRepo), new(mockStorage), NewImageProcessor(1024, 100), new(mockPub), NewSSEHub(), nil, 0, 0)
+		n, err := svc.BackfillVectorsIfEmpty(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("skips when already populated", func(t *testing.T) {
+		svc, _, _, _, _, vec, _ := newTestPhotoSvc()
+		vec.On("CountPoints", mock.Anything).Return(uint64(10), nil).Once()
+		n, err := svc.BackfillVectorsIfEmpty(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("backfills when empty", func(t *testing.T) {
+		svc, pr, _, _, _, vec, _ := newTestPhotoSvc()
+		pts := []model.FaceVectorPoint{{FaceID: "fac_1", UserID: "u1", PhotoID: "p1", PersonID: "per1", PersonName: "Mary", Embedding: []float64{0.6, 0.8}}}
+		vec.On("CountPoints", mock.Anything).Return(uint64(0), nil).Once()
+		pr.On("FindAllTaggedFacePoints", mock.Anything).Return(pts, nil).Once()
+		vec.On("UpsertBatch", mock.Anything, pts).Return(nil).Once()
+		n, err := svc.BackfillVectorsIfEmpty(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+	})
+
+	t.Run("returns error when count fails", func(t *testing.T) {
+		svc, _, _, _, _, vec, _ := newTestPhotoSvc()
+		vec.On("CountPoints", mock.Anything).Return(uint64(0), errors.New("qdrant down")).Once()
+		n, err := svc.BackfillVectorsIfEmpty(ctx)
+		require.ErrorContains(t, err, "count vectors failed")
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("skips upsert when no tagged face points exist", func(t *testing.T) {
+		svc, pr, _, _, _, vec, _ := newTestPhotoSvc()
+		vec.On("CountPoints", mock.Anything).Return(uint64(0), nil).Once()
+		pr.On("FindAllTaggedFacePoints", mock.Anything).Return([]model.FaceVectorPoint{}, nil).Once()
+		n, err := svc.BackfillVectorsIfEmpty(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 0, n)
+		vec.AssertNotCalled(t, "UpsertBatch", mock.Anything, mock.Anything)
+	})
+
+	t.Run("returns error when loading tagged face points fails", func(t *testing.T) {
+		svc, pr, _, _, _, vec, _ := newTestPhotoSvc()
+		vec.On("CountPoints", mock.Anything).Return(uint64(0), nil).Once()
+		pr.On("FindAllTaggedFacePoints", mock.Anything).Return(nil, errors.New("mongo error")).Once()
+		n, err := svc.BackfillVectorsIfEmpty(ctx)
+		require.ErrorContains(t, err, "load tagged face points failed")
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("returns error when upsert batch fails", func(t *testing.T) {
+		svc, pr, _, _, _, vec, _ := newTestPhotoSvc()
+		pts := []model.FaceVectorPoint{{FaceID: "fac_1", UserID: "u1", PhotoID: "p1", PersonID: "per1", PersonName: "Mary", Embedding: []float64{0.6, 0.8}}}
+		vec.On("CountPoints", mock.Anything).Return(uint64(0), nil).Once()
+		pr.On("FindAllTaggedFacePoints", mock.Anything).Return(pts, nil).Once()
+		vec.On("UpsertBatch", mock.Anything, pts).Return(errors.New("upsert failed")).Once()
+		n, err := svc.BackfillVectorsIfEmpty(ctx)
+		require.ErrorContains(t, err, "backfill vectors failed")
+		assert.Equal(t, 0, n)
+	})
+}
+
+func TestPhotoService_QdrantDegradation(t *testing.T) {
+	ctx := context.Background()
+	qdrantErr := errors.New("qdrant unavailable")
+	emb := []float64{0.6, 0.8}
+
+	t.Run("GetPhoto returns photo without suggestion on search error", func(t *testing.T) {
+		svc, pr, _, _, _, vec, _ := newTestPhotoSvc()
+		photo := &model.Photo{
+			ID:     "p1",
+			UserID: "u1",
+			Faces: []model.Face{
+				{FaceID: "f1", Status: model.FaceStatusUntagged, Embedding: emb},
+			},
+		}
+		pr.On("FindByID", mock.Anything, "u1", "p1").Return(photo, nil).Once()
+		vec.On("SearchSimilar", mock.Anything, "u1", emb, 5, 0.38).Return(nil, qdrantErr).Once()
+
+		got, err := svc.GetPhoto(ctx, "u1", "p1")
+		require.NoError(t, err)
+		assert.Nil(t, got.Faces[0].SuggestedPerson)
+	})
+
+	t.Run("TagFace tag and ignore succeed on upsert and delete errors", func(t *testing.T) {
+		svc, pr, pp, _, pub, vec, _ := newTestPhotoSvc()
+		photo := &model.Photo{
+			ID:     "p1",
+			UserID: "u1",
+			Status: model.PhotoStatusNeedsTagging,
+			Faces: []model.Face{
+				{FaceID: "f1", Source: model.FaceSourceDetected, Status: model.FaceStatusUntagged, Embedding: emb},
+			},
+		}
+		mary := &model.Person{ID: "per1", UserID: "u1", DisplayName: "Mary", NormalizedName: "mary"}
+
+		pr.On("FindByID", mock.Anything, "u1", "p1").Return(photo, nil)
+		pp.On("FindByNormalizedName", mock.Anything, "u1", "mary").Return(mary, nil).Once()
+		pr.On("Save", mock.Anything, mock.Anything).Return(nil)
+		vec.On("UpsertFace", mock.Anything, mock.Anything).Return(qdrantErr).Once()
+		pr.On("CountPhotosWithPerson", mock.Anything, "u1", "per1").Return(int64(1), nil)
+		pp.On("SetPhotoCount", mock.Anything, "u1", "per1", int64(1), mock.Anything).Return(nil)
+		pub.On("PublishTagged", mock.Anything, mock.Anything).Return(nil)
+
+		updated, err := svc.TagFace(ctx, "u1", "p1", "f1", model.TagFaceRequest{Action: "tag", Name: "Mary"})
+		require.NoError(t, err)
+		assert.Equal(t, model.FaceStatusTagged, updated.Faces[0].Status)
+
+		vec.On("DeleteFace", mock.Anything, "f1").Return(qdrantErr).Once()
+		updated, err = svc.TagFace(ctx, "u1", "p1", "f1", model.TagFaceRequest{Action: "ignore"})
+		require.NoError(t, err)
+		assert.Equal(t, model.FaceStatusIgnored, updated.Faces[0].Status)
+	})
+
+	t.Run("DeleteOrResetFace succeeds on delete face error", func(t *testing.T) {
+		svc, pr, pp, _, pub, vec, _ := newTestPhotoSvc()
+		photo := &model.Photo{
+			ID:     "p1",
+			UserID: "u1",
+			Faces: []model.Face{
+				{FaceID: "f1", Source: model.FaceSourceDetected, Status: model.FaceStatusTagged, PersonID: "per1", Embedding: emb},
+			},
+		}
+		pr.On("FindByID", mock.Anything, "u1", "p1").Return(photo, nil).Once()
+		pr.On("Save", mock.Anything, mock.Anything).Return(nil).Once()
+		vec.On("DeleteFace", mock.Anything, "f1").Return(qdrantErr).Once()
+		pr.On("CountPhotosWithPerson", mock.Anything, "u1", "per1").Return(int64(0), nil).Once()
+		pp.On("SetPhotoCount", mock.Anything, "u1", "per1", int64(0), mock.Anything).Return(nil).Once()
+		pub.On("PublishTagged", mock.Anything, mock.Anything).Return(nil).Once()
+
+		updated, err := svc.DeleteOrResetFace(ctx, "u1", "p1", "f1")
+		require.NoError(t, err)
+		assert.Equal(t, model.FaceStatusUntagged, updated.Faces[0].Status)
+	})
+
+	t.Run("DeletePhoto succeeds on delete by photo error", func(t *testing.T) {
+		svc, pr, _, st, pub, vec, _ := newTestPhotoSvc()
+		photo := &model.Photo{ID: "p1", UserID: "u1", Version: 1}
+		pr.On("FindByID", mock.Anything, "u1", "p1").Return(photo, nil).Once()
+		pr.On("Delete", mock.Anything, "u1", "p1").Return(nil).Once()
+		st.On("DeleteDir", mock.Anything).Return(nil).Once()
+		vec.On("DeleteByPhoto", mock.Anything, "u1", "p1").Return(qdrantErr).Once()
+		pub.On("PublishDeleted", mock.Anything, mock.Anything).Return(nil).Once()
+
+		require.NoError(t, svc.DeletePhoto(ctx, "u1", "p1"))
+	})
+
+	t.Run("RenamePerson succeeds on payload update error", func(t *testing.T) {
+		svc, pr, pp, _, pub, vec, _ := newTestPhotoSvc()
+		mary := &model.Person{ID: "per1", UserID: "u1", DisplayName: "Mary", NormalizedName: "mary"}
+		pp.On("FindByID", mock.Anything, "u1", "per1").Return(mary, nil).Once()
+		pp.On("FindByNormalizedName", mock.Anything, "u1", "maria").Return(nil, db.ErrNotFound).Once()
+		pp.On("Rename", mock.Anything, "u1", "per1", "Maria", "maria", mock.Anything).Return(nil).Once()
+		pr.On("RenamePersonInFaces", mock.Anything, "u1", "per1", "Maria", "maria", mock.Anything).Return(nil).Once()
+		vec.On("UpdatePersonPayload", mock.Anything, "u1", "per1", "per1", "Maria").Return(qdrantErr).Once()
+		pub.On("PublishPersonRenamed", mock.Anything, mock.Anything).Return(nil).Once()
+
+		renamed, err := svc.RenamePerson(ctx, "u1", "per1", model.RenamePersonRequest{DisplayName: "Maria"})
+		require.NoError(t, err)
+		assert.Equal(t, "Maria", renamed.DisplayName)
+	})
+
+	t.Run("MergePerson succeeds on payload update error", func(t *testing.T) {
+		svc, pr, pp, _, pub, vec, _ := newTestPhotoSvc()
+		src := &model.Person{ID: "per1", UserID: "u1", DisplayName: "Mary", NormalizedName: "mary"}
+		dst := &model.Person{ID: "per2", UserID: "u1", DisplayName: "Mary Jane", NormalizedName: "mary jane"}
+		pp.On("FindByID", mock.Anything, "u1", "per1").Return(src, nil).Once()
+		pp.On("FindByID", mock.Anything, "u1", "per2").Return(dst, nil).Once()
+		pr.On("MergePersonInFaces", mock.Anything, "u1", "per1", "per2", "Mary Jane", "mary jane", mock.Anything).Return(nil).Once()
+		pp.On("Delete", mock.Anything, "u1", "per1").Return(nil).Once()
+		pr.On("CountPhotosWithPerson", mock.Anything, "u1", "per2").Return(int64(2), nil).Once()
+		pp.On("SetPhotoCount", mock.Anything, "u1", "per2", int64(2), mock.Anything).Return(nil).Once()
+		vec.On("UpdatePersonPayload", mock.Anything, "u1", "per1", "per2", "Mary Jane").Return(qdrantErr).Once()
+		pub.On("PublishPersonMerged", mock.Anything, mock.Anything).Return(nil).Once()
+
+		merged, err := svc.MergePerson(ctx, "u1", "per1", "per2")
+		require.NoError(t, err)
+		assert.Equal(t, "per2", merged.ID)
+	})
+
+	t.Run("DeletePerson succeeds on delete by person error", func(t *testing.T) {
+		svc, pr, pp, _, pub, vec, _ := newTestPhotoSvc()
+		person := &model.Person{ID: "per1", UserID: "u1", DisplayName: "Mary", NormalizedName: "mary"}
+		pp.On("FindByID", mock.Anything, "u1", "per1").Return(person, nil).Once()
+		pr.On("ClearPersonFromFaces", mock.Anything, "u1", "per1", mock.Anything).Return(nil).Once()
+		pp.On("Delete", mock.Anything, "u1", "per1").Return(nil).Once()
+		vec.On("DeleteByPerson", mock.Anything, "u1", "per1").Return(qdrantErr).Once()
+		pub.On("PublishPersonDeleted", mock.Anything, mock.Anything).Return(nil).Once()
+
+		require.NoError(t, svc.DeletePerson(ctx, "u1", "per1"))
+	})
 }

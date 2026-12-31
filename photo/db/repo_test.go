@@ -269,20 +269,24 @@ func TestPersonRepo(t *testing.T) {
 	mc.On("Find", mock.Anything, mock.Anything).Return(stubCursor{assign: func(v any) {
 		*v.(*[]model.Photo) = []model.Photo{
 			{
-				ID: "p1",
+				ID:     "p1",
+				UserID: "u1",
 				Faces: []model.Face{
-					{Status: model.FaceStatusTagged, PersonID: "per1", PersonName: "Mary", Embedding: []float64{0.6, 0.8}},
-					{Status: model.FaceStatusIgnored, Embedding: []float64{0.1, 0.2}},
+					{FaceID: "fac_1", Status: model.FaceStatusTagged, PersonID: "per1", PersonName: "Mary", Embedding: []float64{0.6, 0.8}},
+					{FaceID: "fac_2", Status: model.FaceStatusIgnored, Embedding: []float64{0.1, 0.2}},
 				},
 			},
 		}
 	}}, nil).Once()
-	samples, err := pr.FindTaggedFaceSamples(ctx, "u1")
+	points, err := pr.FindAllTaggedFacePoints(ctx)
 	require.NoError(t, err)
-	require.Len(t, samples, 1)
-	assert.Equal(t, "Mary", samples[0].PersonName)
+	require.Len(t, points, 1)
+	assert.Equal(t, "u1", points[0].UserID)
+	assert.Equal(t, "p1", points[0].PhotoID)
+	assert.Equal(t, "fac_1", points[0].FaceID)
+	assert.Equal(t, "Mary", points[0].PersonName)
 
 	mc.On("Find", mock.Anything, mock.Anything).Return(nil, errors.New("io")).Once()
-	_, err = pr.FindTaggedFaceSamples(ctx, "u1")
+	_, err = pr.FindAllTaggedFacePoints(ctx)
 	require.Error(t, err)
 }

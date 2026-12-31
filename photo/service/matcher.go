@@ -6,66 +6,57 @@ import (
 	"github.com/3dev/photo/model"
 )
 
-// CosineSimilarity computes the cosine similarity between two vectors, clamped to [-1, 1].
-// Returns 0 for empty, mismatched, or zero-norm vectors.
-func CosineSimilarity(a, b []float64) float64 {
-	if len(a) == 0 || len(a) != len(b) {
-		return 0
-	}
-	var dot, normA, normB float64
-	for i := range a {
-		dot += a[i] * b[i]
-		normA += a[i] * a[i]
-		normB += b[i] * b[i]
-	}
-	if normA == 0 || normB == 0 {
-		return 0
-	}
-	sim := dot / (math.Sqrt(normA) * math.Sqrt(normB))
-	if sim > 1 {
-		return 1
-	}
-	if sim < -1 {
-		return -1
-	}
-	return sim
-}
-
-// MatchEmbedding compares query against a user's tagged face samples and returns the highest-scoring
-// person (by best nearest-neighbor cosine similarity) if it clears threshold.
-func MatchEmbedding(query []float64, samples []model.FaceSample, threshold float64) *model.FaceSuggestion {
-	if len(query) == 0 || len(samples) == 0 {
+// PickSuggestionFromMatches aggregates top-K vector hits by person_id using cumulative similarity
+// so multiple corroborating neighbors beat a single borderline outlier. Returns the winning person
+// with their highest cosine similarity rounded to 3 decimal places.
+func PickSuggestionFromMatches(matches []model.VectorMatch, threshold float64) *model.FaceSuggestion {
+	if len(matches) == 0 {
 		return nil
 	}
 
-	bestPerPerson := make(map[string]model.FaceSuggestion)
-	for _, s := range samples {
-		if s.PersonID == "" || len(s.Embedding) == 0 {
+	type candidate struct {
+		personID   string
+		personName string
+		totalScore float64
+		bestScore  float64
+	}
+	byPerson := make(map[string]*candidate)
+	for _, m := range matches {
+		if m.PersonID == "" || m.Score < threshold {
 			continue
 		}
-		score := CosineSimilarity(query, s.Embedding)
-		if cur, ok := bestPerPerson[s.PersonID]; !ok || score > cur.Score {
-			bestPerPerson[s.PersonID] = model.FaceSuggestion{
-				PersonID:   s.PersonID,
-				PersonName: s.PersonName,
-				Score:      score,
+		cand, ok := byPerson[m.PersonID]
+		if !ok {
+			byPerson[m.PersonID] = &candidate{
+				personID:   m.PersonID,
+				personName: m.PersonName,
+				totalScore: m.Score,
+				bestScore:  m.Score,
 			}
+			continue
+		}
+		cand.totalScore += m.Score
+		if m.Score > cand.bestScore {
+			cand.bestScore = m.Score
+			cand.personName = m.PersonName
 		}
 	}
 
-	var best *model.FaceSuggestion
-	for _, cand := range bestPerPerson {
-		if cand.Score < threshold {
-			continue
-		}
-		if best == nil || cand.Score > best.Score {
-			c := cand
-			best = &c
+	var best *candidate
+	for _, cand := range byPerson {
+		if best == nil ||
+			cand.totalScore > best.totalScore ||
+			(cand.totalScore == best.totalScore && cand.bestScore > best.bestScore) ||
+			(cand.totalScore == best.totalScore && cand.bestScore == best.bestScore && cand.personID < best.personID) {
+			best = cand
 		}
 	}
 	if best == nil {
 		return nil
 	}
-	best.Score = math.Round(best.Score*1000) / 1000
-	return best
+	return &model.FaceSuggestion{
+		PersonID:   best.personID,
+		PersonName: best.personName,
+		Score:      math.Round(best.bestScore*1000) / 1000,
+	}
 }

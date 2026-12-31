@@ -44,11 +44,22 @@ type FaceSuggestion struct {
 	Score      float64 `bson:"score" json:"score"`
 }
 
-// FaceSample pairs a tagged person identity with its stored 128-D face embedding.
-type FaceSample struct {
+// FaceVectorPoint represents a tagged face embedding indexed in Qdrant.
+type FaceVectorPoint struct {
+	FaceID     string
+	UserID     string
+	PhotoID    string
 	PersonID   string
 	PersonName string
 	Embedding  []float64
+}
+
+// VectorMatch represents a single nearest-neighbor hit returned by the vector store.
+type VectorMatch struct {
+	FaceID     string
+	PersonID   string
+	PersonName string
+	Score      float64
 }
 
 // Face represents a detected or manually drawn face region on a photo.

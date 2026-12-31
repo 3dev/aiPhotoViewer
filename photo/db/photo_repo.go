@@ -125,10 +125,9 @@ func (r *PhotoRepo) CountPhotosWithPerson(ctx context.Context, userID, personID 
 	return count, nil
 }
 
-// FindTaggedFaceSamples returns tagged face embeddings belonging to userID for recognition matching.
-func (r *PhotoRepo) FindTaggedFaceSamples(ctx context.Context, userID string) ([]model.FaceSample, error) {
+// FindAllTaggedFacePoints returns all tagged face embeddings across all users for Qdrant index backfill.
+func (r *PhotoRepo) FindAllTaggedFacePoints(ctx context.Context) ([]model.FaceVectorPoint, error) {
 	filter := bson.M{
-		"user_id": userID,
 		"faces": bson.M{
 			"$elemMatch": bson.M{
 				"status":      model.FaceStatusTagged,
@@ -136,22 +135,25 @@ func (r *PhotoRepo) FindTaggedFaceSamples(ctx context.Context, userID string) ([
 			},
 		},
 	}
-	opts := options.Find().SetProjection(bson.M{"faces": 1})
+	opts := options.Find().SetProjection(bson.M{"user_id": 1, "faces": 1})
 	cur, err := r.coll.Find(ctx, filter, opts)
 	if err != nil {
-		return nil, fmt.Errorf("find tagged face samples failed: %w", err)
+		return nil, fmt.Errorf("find tagged face points failed: %w", err)
 	}
 	defer func() { _ = cur.Close(ctx) }()
 
 	var docs []model.Photo
 	if err := cur.All(ctx, &docs); err != nil {
-		return nil, fmt.Errorf("decode tagged face samples failed: %w", err)
+		return nil, fmt.Errorf("decode tagged face points failed: %w", err)
 	}
-	samples := make([]model.FaceSample, 0)
+	points := make([]model.FaceVectorPoint, 0)
 	for _, doc := range docs {
 		for _, f := range doc.Faces {
 			if f.Status == model.FaceStatusTagged && f.PersonID != "" && len(f.Embedding) > 0 {
-				samples = append(samples, model.FaceSample{
+				points = append(points, model.FaceVectorPoint{
+					FaceID:     f.FaceID,
+					UserID:     doc.UserID,
+					PhotoID:    doc.ID,
 					PersonID:   f.PersonID,
 					PersonName: f.PersonName,
 					Embedding:  f.Embedding,
@@ -159,7 +161,7 @@ func (r *PhotoRepo) FindTaggedFaceSamples(ctx context.Context, userID string) ([
 			}
 		}
 	}
-	return samples, nil
+	return points, nil
 }
 
 // RenamePersonInFaces updates all face references matching personID across a user's photos.

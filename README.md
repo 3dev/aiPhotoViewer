@@ -18,12 +18,47 @@ A self-hosted, multi-user photo library with automatic face detection, face-reco
 | `UI/` | React, Vite, TypeScript, Tailwind CSS, Nginx | Web SPA; Nginx proxies `/api/` (and SSE) to `api-gateway` |
 | `api-gateway/` | Go (Echo v5, Resty v2) | Single API entry point, JWT cookie validation, unbuffered media/SSE proxy |
 | `auth/` | Go (Echo v5, MongoDB) | Users, bcrypt hashing, JWT access & rotating refresh tokens (`auth_db`) |
-| `photo/` | Go (Echo v5, MongoDB, NATS) | Uploads, thumbnails, storage, faces, people, SSE hub (`photo_db`) |
+| `photo/` | Go (Echo v5, MongoDB, Qdrant, NATS) | Uploads, thumbnails, storage, faces, people, SSE hub (`photo_db`) |
 | `face-scan/` | Go (Echo v5, NATS, Resty v2) | Consumes `photos.uploaded`, calls `face-detector`, publishes `photos.scanned` |
 | `search/` | Go (Echo v5, MongoDB, NATS) | Event-projected read model & AND-intersection search (`search_db`) |
 | `face-detector/` | Python (FastAPI, OpenCV YuNet + SFace) | Stateless CPU face detection & embedding extraction |
 | `mongo` | MongoDB 7 | Isolated per-service databases initialized by `mongo-init` |
+| `qdrant` | Qdrant v1.13 | Vector index (gRPC `:6334`) for k-NN face-recognition suggestions |
 | `nats` | NATS JetStream 2.10 | Asynchronous event bus (`PHOTOS` stream) |
+
+---
+
+## Local Development & Testing
+
+```bash
+git clone https://github.com/3dev/aiPhotoViewer.git
+cd aiPhotoViewer
+make init-env   # creates .env with randomly generated secrets if missing
+make up         # builds & starts all services (docker-compose.yml + docker-compose.dev.yml)
+```
+
+- Full app (containerized UI + backend): `http://localhost:8080`
+- Dev loopback ports (only exposed by `docker-compose.dev.yml`, bound to `127.0.0.1`):
+  - `api-gateway`: `127.0.0.1:8180`
+  - `mongo`: `127.0.0.1:27018`
+  - `nats`: `127.0.0.1:4223` (monitor: `127.0.0.1:8223`)
+  - `qdrant`: `127.0.0.1:6333` (dashboard/HTTP), `127.0.0.1:6334` (gRPC)
+- Hot-reload UI dev server:
+
+  ```bash
+  make dev-ui     # serves http://localhost:5180, proxying /api -> http://127.0.0.1:8180
+  ```
+
+### Running Tests
+
+```bash
+make test           # Go unit tests (-race -cover) across all 5 services
+make test-frontend  # TypeScript/Vite build + Vitest
+make test-detector  # Python pytest (runs locally or falls back to Docker)
+make test-all       # Run all three suites
+```
+
+Stop local containers with `make down`.
 
 ---
 
@@ -78,43 +113,11 @@ When running behind Caddy, Traefik, Nginx Proxy Manager, or Cloudflare Tunnel:
 By default, `docker-compose.yml` uses named Docker volumes:
 
 - `photo_storage` — normalized photos and thumbnails
-- `mongo_data` — `auth_db`, `photo_db`, and `search_db`
+- `mongo_data` — `auth_db`, `photo_db`, and `search_db` (source of truth)
+- `qdrant_data` — face embedding vector index (automatically rebuilt from `photo_db` on startup if empty/missing)
 - `nats_data` — JetStream state
 
 To store photos or databases on a host/NAS path instead, replace the volume mounts in `docker-compose.yml` (e.g., `/mnt/nas/aiphoto/photos:/data/photos` on both `photo` and `face-scan`, and `/mnt/nas/aiphoto/mongo:/data/db` on `mongo`).
-
----
-
-## Local Development & Testing
-
-```bash
-git clone https://github.com/3dev/aiPhotoViewer.git
-cd aiPhotoViewer
-make init-env   # creates .env with randomly generated secrets if missing
-make up         # builds & starts all services (docker-compose.yml + docker-compose.dev.yml)
-```
-
-- Full app (containerized UI + backend): `http://localhost:8080`
-- Dev loopback ports (only exposed by `docker-compose.dev.yml`, bound to `127.0.0.1`):
-  - `api-gateway`: `127.0.0.1:8180`
-  - `mongo`: `127.0.0.1:27018`
-  - `nats`: `127.0.0.1:4223` (monitor: `127.0.0.1:8223`)
-- Hot-reload UI dev server:
-
-  ```bash
-  make dev-ui     # serves http://localhost:5180, proxying /api -> http://127.0.0.1:8180
-  ```
-
-### Running Tests
-
-```bash
-make test           # Go unit tests (-race -cover) across all 5 services
-make test-frontend  # TypeScript/Vite build + Vitest
-make test-detector  # Python pytest (runs locally or falls back to Docker)
-make test-all       # Run all three suites
-```
-
-Stop local containers with `make down`.
 
 ---
 
@@ -124,9 +127,10 @@ Docker Compose is recommended, but every component runs natively on Linux:
 
 1. **MongoDB 7**: start `mongod` and initialize the 3 isolated databases/users using [infra/mongo/init-dbs.js](infra/mongo/init-dbs.js) (`AUTH_MONGO_PASS`, `PHOTO_MONGO_PASS`, `SEARCH_MONGO_PASS`).
 2. **NATS Server**: run `nats-server -js -sd /var/lib/nats/jetstream`.
-3. **Face Detector**: install Python 3.12 + `face-detector/requirements.txt`, download the pinned YuNet & SFace `.onnx` models from `face-detector/Dockerfile`, and run `uvicorn app.main:app --host 127.0.0.1 --port 8085`.
-4. **Go services**: build each module independently (`GOWORK=off go build -o <bin> ./main.go`) and run with its `config/config.yaml` and environment variables (`MONGO_URI`, `JWT_SECRET`, `NATS_URL`, `STORAGE_ROOT`, `DETECTOR_URL`, etc.).
-5. **UI**: run `cd UI && npm ci && npm run build`, serve `UI/dist/` with Nginx/Caddy using the proxy rules from `UI/nginx.conf`.
+3. **Qdrant** *(optional for face suggestions)*: run `qdrant` (default gRPC `:6334`) and set `QDRANT_HOST=127.0.0.1` for `photo`.
+4. **Face Detector**: install Python 3.12 + `face-detector/requirements.txt`, download the pinned YuNet & SFace `.onnx` models from `face-detector/Dockerfile`, and run `uvicorn app.main:app --host 127.0.0.1 --port 8085`.
+5. **Go services**: build each module independently (`GOWORK=off go build -o <bin> ./main.go`) and run with its `config/config.yaml` and environment variables (`MONGO_URI`, `JWT_SECRET`, `NATS_URL`, `QDRANT_HOST`, `STORAGE_ROOT`, `DETECTOR_URL`, etc.).
+6. **UI**: run `cd UI && npm ci && npm run build`, serve `UI/dist/` with Nginx/Caddy using the proxy rules from `UI/nginx.conf`.
 
 ## License
 

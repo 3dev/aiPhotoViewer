@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"time"
@@ -38,7 +39,7 @@ type PhotoRepository interface {
 	Save(ctx context.Context, p *model.Photo) error
 	Delete(ctx context.Context, userID, photoID string) error
 	CountPhotosWithPerson(ctx context.Context, userID, personID string) (int64, error)
-	FindTaggedFaceSamples(ctx context.Context, userID string) ([]model.FaceSample, error)
+	FindAllTaggedFacePoints(ctx context.Context) ([]model.FaceVectorPoint, error)
 	RenamePersonInFaces(ctx context.Context, userID, personID, newDisplay, newNormalized string, now time.Time) error
 	MergePersonInFaces(ctx context.Context, userID, sourceID, targetID, targetDisplay, targetNormalized string, now time.Time) error
 	ClearPersonFromFaces(ctx context.Context, userID, personID string, now time.Time) error
@@ -78,6 +79,18 @@ type UploadFile struct {
 	Data     []byte
 }
 
+// FaceVectorStore defines the vector index contract backed by Qdrant.
+type FaceVectorStore interface {
+	CountPoints(ctx context.Context) (uint64, error)
+	UpsertFace(ctx context.Context, pt model.FaceVectorPoint) error
+	UpsertBatch(ctx context.Context, pts []model.FaceVectorPoint) error
+	DeleteFace(ctx context.Context, faceID string) error
+	DeleteByPhoto(ctx context.Context, userID, photoID string) error
+	DeleteByPerson(ctx context.Context, userID, personID string) error
+	UpdatePersonPayload(ctx context.Context, userID, oldPersonID, newPersonID, newPersonName string) error
+	SearchSimilar(ctx context.Context, userID string, embedding []float64, limit int, scoreThreshold float64) ([]model.VectorMatch, error)
+}
+
 // PhotoService implements photo upload, scanning updates, face tagging, manual boxes, people management, and media access.
 type PhotoService struct {
 	photos              PhotoRepository
@@ -86,7 +99,9 @@ type PhotoService struct {
 	processor           *ImageProcessor
 	publisher           EventPublisher
 	sse                 *SSEHub
+	vectors             FaceVectorStore
 	suggestionThreshold float64
+	suggestionTopK      int
 	nowFn               func() time.Time
 }
 
@@ -98,10 +113,15 @@ func NewPhotoService(
 	processor *ImageProcessor,
 	publisher EventPublisher,
 	sse *SSEHub,
+	vectors FaceVectorStore,
 	suggestionThreshold float64,
+	suggestionTopK int,
 ) *PhotoService {
 	if suggestionThreshold <= 0 {
 		suggestionThreshold = 0.38
+	}
+	if suggestionTopK <= 0 {
+		suggestionTopK = 5
 	}
 	return &PhotoService{
 		photos:              photos,
@@ -110,9 +130,36 @@ func NewPhotoService(
 		processor:           processor,
 		publisher:           publisher,
 		sse:                 sse,
+		vectors:             vectors,
 		suggestionThreshold: suggestionThreshold,
+		suggestionTopK:      suggestionTopK,
 		nowFn:               func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// BackfillVectorsIfEmpty populates Qdrant from MongoDB when the vector collection is empty.
+func (s *PhotoService) BackfillVectorsIfEmpty(ctx context.Context) (int, error) {
+	if s.vectors == nil {
+		return 0, nil
+	}
+	count, err := s.vectors.CountPoints(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("count vectors failed: %w", err)
+	}
+	if count > 0 {
+		return 0, nil
+	}
+	pts, err := s.photos.FindAllTaggedFacePoints(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("load tagged face points failed: %w", err)
+	}
+	if len(pts) == 0 {
+		return 0, nil
+	}
+	if err := s.vectors.UpsertBatch(ctx, pts); err != nil {
+		return 0, fmt.Errorf("backfill vectors failed: %w", err)
+	}
+	return len(pts), nil
 }
 
 // UploadBatch validates, EXIF-normalizes, thumbnails, stores, and queues each image for async face scanning.
@@ -211,17 +258,7 @@ func (s *PhotoService) HandleScanned(ctx context.Context, ev model.PhotoScannedE
 				kept = append(kept, f)
 			}
 		}
-		var samples []model.FaceSample
-		if len(ev.Faces) > 0 {
-			if loaded, sampleErr := s.photos.FindTaggedFaceSamples(ctx, ev.UserID); sampleErr == nil {
-				samples = loaded
-			}
-		}
 		for _, df := range ev.Faces {
-			var suggestion *model.FaceSuggestion
-			if len(df.Embedding) > 0 && len(samples) > 0 {
-				suggestion = MatchEmbedding(df.Embedding, samples, s.suggestionThreshold)
-			}
 			kept = append(kept, model.Face{
 				FaceID:          "fac_" + uuid.NewString(),
 				BBox:            df.BBox,
@@ -229,7 +266,7 @@ func (s *PhotoService) HandleScanned(ctx context.Context, ev model.PhotoScannedE
 				Source:          model.FaceSourceDetected,
 				Status:          model.FaceStatusUntagged,
 				Embedding:       df.Embedding,
-				SuggestedPerson: suggestion,
+				SuggestedPerson: s.suggestFace(ctx, ev.UserID, df.Embedding),
 				UpdatedAt:       now,
 			})
 		}
@@ -270,8 +307,7 @@ func (s *PhotoService) ListPhotos(ctx context.Context, userID, status string, pa
 	}, nil
 }
 
-// GetPhoto fetches a single photo owned by userID and refreshes suggestions for untagged faces with embeddings.
-func (s *PhotoService) GetPhoto(ctx context.Context, userID, photoID string) (*model.Photo, error) {
+func (s *PhotoService) findPhoto(ctx context.Context, userID, photoID string) (*model.Photo, error) {
 	p, err := s.photos.FindByID(ctx, userID, photoID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -279,20 +315,30 @@ func (s *PhotoService) GetPhoto(ctx context.Context, userID, photoID string) (*m
 		}
 		return nil, err
 	}
-	hasUntaggedEmbedding := false
-	for _, f := range p.Faces {
-		if f.Status == model.FaceStatusUntagged && len(f.Embedding) > 0 {
-			hasUntaggedEmbedding = true
-			break
-		}
+	return p, nil
+}
+
+func (s *PhotoService) suggestFace(ctx context.Context, userID string, embedding []float64) *model.FaceSuggestion {
+	if s.vectors == nil || len(embedding) == 0 {
+		return nil
 	}
-	if hasUntaggedEmbedding {
-		if samples, sampleErr := s.photos.FindTaggedFaceSamples(ctx, userID); sampleErr == nil && len(samples) > 0 {
-			for i := range p.Faces {
-				if p.Faces[i].Status == model.FaceStatusUntagged && len(p.Faces[i].Embedding) > 0 {
-					p.Faces[i].SuggestedPerson = MatchEmbedding(p.Faces[i].Embedding, samples, s.suggestionThreshold)
-				}
-			}
+	hits, err := s.vectors.SearchSimilar(ctx, userID, embedding, s.suggestionTopK, s.suggestionThreshold)
+	if err != nil {
+		slog.WarnContext(ctx, "qdrant face search failed", "user_id", userID, "error", err)
+		return nil
+	}
+	return PickSuggestionFromMatches(hits, s.suggestionThreshold)
+}
+
+// GetPhoto fetches a single photo owned by userID and refreshes suggestions for untagged faces with embeddings.
+func (s *PhotoService) GetPhoto(ctx context.Context, userID, photoID string) (*model.Photo, error) {
+	p, err := s.findPhoto(ctx, userID, photoID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range p.Faces {
+		if p.Faces[i].Status == model.FaceStatusUntagged && len(p.Faces[i].Embedding) > 0 {
+			p.Faces[i].SuggestedPerson = s.suggestFace(ctx, userID, p.Faces[i].Embedding)
 		}
 	}
 	return p, nil
@@ -300,7 +346,7 @@ func (s *PhotoService) GetPhoto(ctx context.Context, userID, photoID string) (*m
 
 // OpenMedia opens either the thumbnail or EXIF-normalized original image stream.
 func (s *PhotoService) OpenMedia(ctx context.Context, userID, photoID string, thumbnail bool) (io.ReadCloser, int64, string, error) {
-	p, err := s.GetPhoto(ctx, userID, photoID)
+	p, err := s.findPhoto(ctx, userID, photoID)
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -320,7 +366,7 @@ func (s *PhotoService) OpenMedia(ctx context.Context, userID, photoID string, th
 
 // TagFace names or ignores a face on a photo and publishes photos.tagged when tagged mappings change.
 func (s *PhotoService) TagFace(ctx context.Context, userID, photoID, faceID string, req model.TagFaceRequest) (*model.Photo, error) {
-	photo, err := s.GetPhoto(ctx, userID, photoID)
+	photo, err := s.findPhoto(ctx, userID, photoID)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +380,9 @@ func (s *PhotoService) TagFace(ctx context.Context, userID, photoID, faceID stri
 	if photo.Faces[idx].PersonID != "" {
 		affected[photo.Faces[idx].PersonID] = struct{}{}
 	}
+	wasTagged := photo.Faces[idx].Status == model.FaceStatusTagged
 	publishSearch := false
+	vectorAction := ""
 
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "tag":
@@ -355,9 +403,11 @@ func (s *PhotoService) TagFace(ctx context.Context, userID, photoID, faceID stri
 		photo.Faces[idx].UpdatedAt = now
 		affected[person.ID] = struct{}{}
 		publishSearch = true
+		vectorAction = "upsert"
 	case "ignore":
-		if photo.Faces[idx].Status == model.FaceStatusTagged {
+		if wasTagged {
 			publishSearch = true
+			vectorAction = "delete"
 		}
 		photo.Faces[idx].Status = model.FaceStatusIgnored
 		photo.Faces[idx].PersonID = ""
@@ -376,6 +426,25 @@ func (s *PhotoService) TagFace(ctx context.Context, userID, photoID, faceID stri
 	if err := s.photos.Save(ctx, photo); err != nil {
 		return nil, err
 	}
+	if s.vectors != nil && len(photo.Faces[idx].Embedding) > 0 {
+		f := photo.Faces[idx]
+		if vectorAction == "upsert" {
+			if vErr := s.vectors.UpsertFace(ctx, model.FaceVectorPoint{
+				FaceID:     f.FaceID,
+				UserID:     userID,
+				PhotoID:    photo.ID,
+				PersonID:   f.PersonID,
+				PersonName: f.PersonName,
+				Embedding:  f.Embedding,
+			}); vErr != nil {
+				slog.WarnContext(ctx, "qdrant upsert face failed", "face_id", f.FaceID, "error", vErr)
+			}
+		} else if vectorAction == "delete" {
+			if vErr := s.vectors.DeleteFace(ctx, f.FaceID); vErr != nil {
+				slog.WarnContext(ctx, "qdrant delete face failed", "face_id", f.FaceID, "error", vErr)
+			}
+		}
+	}
 	if err := s.refreshPersonCounts(ctx, userID, affected, now); err != nil {
 		return nil, err
 	}
@@ -393,7 +462,7 @@ func (s *PhotoService) AddManualFace(ctx context.Context, userID, photoID string
 	if err := validateBBox(req.BBox); err != nil {
 		return nil, err
 	}
-	photo, err := s.GetPhoto(ctx, userID, photoID)
+	photo, err := s.findPhoto(ctx, userID, photoID)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +514,7 @@ func (s *PhotoService) AddManualFace(ctx context.Context, userID, photoID string
 
 // DeleteOrResetFace removes a manual face box completely or resets a detected face back to untagged.
 func (s *PhotoService) DeleteOrResetFace(ctx context.Context, userID, photoID, faceID string) (*model.Photo, error) {
-	photo, err := s.GetPhoto(ctx, userID, photoID)
+	photo, err := s.findPhoto(ctx, userID, photoID)
 	if err != nil {
 		return nil, err
 	}
@@ -457,6 +526,7 @@ func (s *PhotoService) DeleteOrResetFace(ctx context.Context, userID, photoID, f
 	now := s.nowFn()
 	affected := make(map[string]struct{})
 	publishSearch := photo.Faces[idx].Status == model.FaceStatusTagged
+	hadEmbedding := len(photo.Faces[idx].Embedding) > 0
 	if photo.Faces[idx].PersonID != "" {
 		affected[photo.Faces[idx].PersonID] = struct{}{}
 	}
@@ -478,6 +548,11 @@ func (s *PhotoService) DeleteOrResetFace(ctx context.Context, userID, photoID, f
 	if err := s.photos.Save(ctx, photo); err != nil {
 		return nil, err
 	}
+	if publishSearch && hadEmbedding && s.vectors != nil {
+		if vErr := s.vectors.DeleteFace(ctx, faceID); vErr != nil {
+			slog.WarnContext(ctx, "qdrant delete face failed", "face_id", faceID, "error", vErr)
+		}
+	}
 	if err := s.refreshPersonCounts(ctx, userID, affected, now); err != nil {
 		return nil, err
 	}
@@ -492,7 +567,7 @@ func (s *PhotoService) DeleteOrResetFace(ctx context.Context, userID, photoID, f
 
 // CompleteTagging marks any remaining untagged faces as ignored and transitions the photo to ready.
 func (s *PhotoService) CompleteTagging(ctx context.Context, userID, photoID string) (*model.Photo, error) {
-	photo, err := s.GetPhoto(ctx, userID, photoID)
+	photo, err := s.findPhoto(ctx, userID, photoID)
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +592,7 @@ func (s *PhotoService) CompleteTagging(ctx context.Context, userID, photoID stri
 
 // DeletePhoto removes the photo record, disk files, updates person counts, and publishes photos.deleted.
 func (s *PhotoService) DeletePhoto(ctx context.Context, userID, photoID string) error {
-	photo, err := s.GetPhoto(ctx, userID, photoID)
+	photo, err := s.findPhoto(ctx, userID, photoID)
 	if err != nil {
 		return err
 	}
@@ -532,6 +607,11 @@ func (s *PhotoService) DeletePhoto(ctx context.Context, userID, photoID string) 
 		return err
 	}
 	_ = s.storage.DeleteDir(filepath.Join(userID, photoID))
+	if s.vectors != nil {
+		if vErr := s.vectors.DeleteByPhoto(ctx, userID, photoID); vErr != nil {
+			slog.WarnContext(ctx, "qdrant delete by photo failed", "photo_id", photoID, "error", vErr)
+		}
+	}
 
 	now := s.nowFn()
 	if err := s.refreshPersonCounts(ctx, userID, affected, now); err != nil {
@@ -587,6 +667,11 @@ func (s *PhotoService) RenamePerson(ctx context.Context, userID, personID string
 	if err := s.photos.RenamePersonInFaces(ctx, userID, source.ID, clean, norm, now); err != nil {
 		return nil, err
 	}
+	if s.vectors != nil {
+		if vErr := s.vectors.UpdatePersonPayload(ctx, userID, source.ID, source.ID, clean); vErr != nil {
+			slog.WarnContext(ctx, "qdrant rename person payload failed", "person_id", source.ID, "error", vErr)
+		}
+	}
 	if err := s.publisher.PublishPersonRenamed(ctx, &model.PersonRenamedEvent{
 		EventID:           "evt_" + uuid.NewString(),
 		OccurredAt:        now,
@@ -638,6 +723,11 @@ func (s *PhotoService) MergePerson(ctx context.Context, userID, sourceID, target
 	if err := s.people.SetPhotoCount(ctx, userID, target.ID, count, now); err != nil {
 		return nil, err
 	}
+	if s.vectors != nil {
+		if vErr := s.vectors.UpdatePersonPayload(ctx, userID, source.ID, target.ID, target.DisplayName); vErr != nil {
+			slog.WarnContext(ctx, "qdrant merge person payload failed", "source_id", source.ID, "target_id", target.ID, "error", vErr)
+		}
+	}
 	if err := s.publisher.PublishPersonMerged(ctx, &model.PersonMergedEvent{
 		EventID:              "evt_" + uuid.NewString(),
 		OccurredAt:           now,
@@ -670,6 +760,11 @@ func (s *PhotoService) DeletePerson(ctx context.Context, userID, personID string
 	}
 	if err := s.people.Delete(ctx, userID, person.ID); err != nil {
 		return err
+	}
+	if s.vectors != nil {
+		if vErr := s.vectors.DeleteByPerson(ctx, userID, person.ID); vErr != nil {
+			slog.WarnContext(ctx, "qdrant delete by person failed", "person_id", person.ID, "error", vErr)
+		}
 	}
 	if err := s.publisher.PublishPersonDeleted(ctx, &model.PersonDeletedEvent{
 		EventID:        "evt_" + uuid.NewString(),
